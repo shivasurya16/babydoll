@@ -1,11 +1,98 @@
 // Where wins live. One small interface, two backends:
 //   files   - installed app with full access: ~/Documents/Little Wins Artifact/YYYY-MM/<name>.json (+ .png)
 //   browser - IndexedDB in this viewer's browser
-// A win: { id, createdAt, kind: "note" | "screenshot", text, image }
-// Every backend: kind, list(), add({kind, text, blob}), update(win, {text}), remove(win), url(win), reveal?()
+// An entry: { id, createdAt, date, day, time, kind, title, text, images: [{ id, name, width, height }], image, width, height }
+// Existing single-image / text-only entries in IndexedDB v1 are preserved and normalized on read.
 const ROOT = "~/Documents/Little Wins Artifact";
+const TZ = "Asia/Kolkata";
 const pad = (n) => String(n).padStart(2, "0");
 const newId = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+
+const DATE_FMT = new Intl.DateTimeFormat("en-IN", { timeZone: TZ, day: "numeric", month: "short", year: "numeric" });
+const DAY_FMT = new Intl.DateTimeFormat("en-IN", { timeZone: TZ, weekday: "long" });
+const TIME_FMT = new Intl.DateTimeFormat("en-IN", { timeZone: TZ, hour: "numeric", minute: "2-digit", hour12: true });
+const MONTH_FMT = new Intl.DateTimeFormat("en-IN", { timeZone: TZ, month: "long" });
+const DAYNUM_FMT = new Intl.DateTimeFormat("en-IN", { timeZone: TZ, day: "numeric" });
+const YMD_FMT = new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" });
+
+export function formatStamp(isoOrDate) {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (isNaN(d)) return { date: "", day: "", time: "", month: "", dayNum: "", ymd: "" };
+  return {
+    date: DATE_FMT.format(d),
+    day: DAY_FMT.format(d),
+    time: TIME_FMT.format(d).toLowerCase(),
+    month: MONTH_FMT.format(d).toLowerCase(),
+    dayNum: DAYNUM_FMT.format(d),
+    ymd: YMD_FMT.format(d),
+  };
+}
+
+export function stampFields(iso) {
+  const s = formatStamp(iso);
+  return { date: s.date, day: s.day, time: s.time };
+}
+
+export function entryKind(text, images, title = "") {
+  const hasImg = Array.isArray(images) && images.length > 0;
+  const hasText = Boolean((text && text.trim()) || (title && title.trim()));
+  if (hasImg && hasText) return "mixed";
+  if (hasImg) return "screenshot";
+  return "note";
+}
+
+function normalizeImages(raw) {
+  if (Array.isArray(raw.images)) {
+    return raw.images
+      .filter((x) => x && (x.id || x.name))
+      .map((x, i) => ({
+        id: x.id || `${raw.id}-img-${i}`,
+        name: x.name || `${x.id || raw.id + "-" + i}.png`,
+        width: x.width || 4,
+        height: x.height || 3,
+      }));
+  }
+  if (raw.image) {
+    return [{
+      id: `${raw.id}-0`,
+      name: raw.image,
+      width: raw.width || 4,
+      height: raw.height || 3,
+    }];
+  }
+  return [];
+}
+
+export function normalizeWin(raw) {
+  const createdAt = raw.createdAt || new Date().toISOString();
+  const stamp = stampFields(createdAt);
+  const title = typeof raw.title === "string" ? raw.title : "";
+  const text = typeof raw.text === "string" ? raw.text : "";
+  const images = normalizeImages(raw);
+  const first = images[0] || null;
+  return {
+    id: raw.id,
+    createdAt,
+    date: raw.date || stamp.date,
+    day: raw.day || stamp.day,
+    time: raw.time || stamp.time,
+    title,
+    text,
+    images,
+    kind: entryKind(text, images, title),
+    image: first ? first.name : null,
+    ...(first ? { width: first.width, height: first.height } : {}),
+  };
+}
+
+function syncDerived(w) {
+  const first = w.images?.[0] || null;
+  w.kind = entryKind(w.text, w.images, w.title);
+  w.image = first ? first.name : null;
+  if (first) { w.width = first.width; w.height = first.height; }
+  else { delete w.width; delete w.height; }
+  return w;
+}
 
 // Any picture a browser can decode becomes a PNG, at most 2600 px on its long side.
 export async function toPng(blob) {
@@ -25,17 +112,36 @@ export async function toPng(blob) {
   return { png, width: c.width, height: c.height };
 }
 
-function fresh(kind, text, size) {
-  return { id: newId(), createdAt: new Date().toISOString(), kind, text: text || "", image: null,
-           ...(size ? { width: size.width, height: size.height } : {}) };
+function fresh({ title, text, createdAt }) {
+  const iso = createdAt || new Date().toISOString();
+  const stamp = stampFields(iso);
+  return {
+    id: newId(),
+    createdAt: iso,
+    date: stamp.date,
+    day: stamp.day,
+    time: stamp.time,
+    title: (title || "").trim(),
+    text: (text || "").trim(),
+    images: [],
+    kind: "note",
+    image: null,
+  };
 }
+
 const byDate = (a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0);
+const blobListFrom = (input) => {
+  if (Array.isArray(input.blobs)) return input.blobs.filter(Boolean);
+  if (input.blob) return [input.blob];
+  return [];
+};
 
 // ---------------------------------------------------------------- files on disk
 export function fileStorage(desktop) {
   const { fs, shell } = desktop;
-  const urls = new Map(), where = new Map();       // id -> blob: URL, id -> { dir, name }
+  const urls = new Map(), where = new Map();       // imageId -> blob: URL, entryId -> { dir, name }
   const clean = (w) => { const { _dir, _name, ...rest } = w; return rest; };
+
   return {
     kind: "files",
     async list() {
@@ -47,8 +153,9 @@ export function fileStorage(desktop) {
         const names = (await fs.readdir(dir)).filter((f) => f.isFile && f.name.endsWith(".json"));
         await Promise.all(names.map(async (f) => {
           try {
-            const w = JSON.parse(await fs.readFile(`${dir}/${f.name}`, "utf8"));
-            if (!w || !w.id || !w.createdAt) return;
+            const raw = JSON.parse(await fs.readFile(`${dir}/${f.name}`, "utf8"));
+            if (!raw || !raw.id || !raw.createdAt) return;
+            const w = normalizeWin(raw);
             where.set(w.id, { dir, name: f.name.slice(0, -5) });
             out.push(w);
           } catch { /* a file that is not ours */ }
@@ -56,52 +163,101 @@ export function fileStorage(desktop) {
       }));
       return out.sort(byDate);
     },
-    async add({ kind, text, blob, createdAt }) {
-      const size = blob ? await toPng(blob) : null;
-      const w = fresh(kind, text, size);
-      if (createdAt) w.createdAt = createdAt;
+    async add(entry) {
+      const w = fresh(entry);
+      const rawBlobs = blobListFrom(entry);
       const d = new Date(w.createdAt);
       const dir = `${ROOT}/${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
       const name = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${w.id.slice(-6)}`;
       await fs.mkdir(dir, { recursive: true });
-      if (size) {
-        await fs.writeFile(`${dir}/${name}.png`, new Uint8Array(await size.png.arrayBuffer()));
-        w.image = `${name}.png`;
-        urls.set(w.id, URL.createObjectURL(size.png));
+      for (let i = 0; i < rawBlobs.length; i++) {
+        const size = await toPng(rawBlobs[i]);
+        const imgId = `${w.id}-${i}-${Math.random().toString(36).slice(2, 5)}`;
+        const fname = i === 0 ? `${name}.png` : `${name}-${i}.png`;
+        await fs.writeFile(`${dir}/${fname}`, new Uint8Array(await size.png.arrayBuffer()));
+        w.images.push({ id: imgId, name: fname, width: size.width, height: size.height });
+        urls.set(imgId, URL.createObjectURL(size.png));
       }
+      syncDerived(w);
       await fs.writeFile(`${dir}/${name}.json`, JSON.stringify(w, null, 1), "utf8");
       where.set(w.id, { dir, name });
       return w;
     },
-    async update(w, patch) {
+    async update(w, patch = {}) {
       const at = where.get(w.id);
-      Object.assign(w, patch);
+      if ("title" in patch) w.title = String(patch.title || "").trim();
+      if ("text" in patch) w.text = String(patch.text || "").trim();
+      if ("createdAt" in patch && patch.createdAt) {
+        w.createdAt = patch.createdAt;
+        Object.assign(w, stampFields(w.createdAt));
+      }
+      if (Array.isArray(patch.removeImageIds) && patch.removeImageIds.length) {
+        const rm = new Set(patch.removeImageIds);
+        const kept = [];
+        for (const im of w.images || []) {
+          if (rm.has(im.id)) {
+            await shell.trashItem(`${at.dir}/${im.name}`).catch(() => {});
+            const u = urls.get(im.id); if (u) URL.revokeObjectURL(u);
+            urls.delete(im.id);
+          } else kept.push(im);
+        }
+        w.images = kept;
+      }
+      if (Array.isArray(patch.addBlobs) && patch.addBlobs.length) {
+        await fs.mkdir(at.dir, { recursive: true });
+        for (const b of patch.addBlobs) {
+          const size = await toPng(b);
+          const imgId = `${w.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+          const fname = `${at.name}-${imgId.slice(-5)}.png`;
+          await fs.writeFile(`${at.dir}/${fname}`, new Uint8Array(await size.png.arrayBuffer()));
+          w.images.push({ id: imgId, name: fname, width: size.width, height: size.height });
+          urls.set(imgId, URL.createObjectURL(size.png));
+        }
+      }
+      syncDerived(w);
       await fs.writeFile(`${at.dir}/${at.name}.json`, JSON.stringify(clean(w), null, 1), "utf8");
       return w;
     },
     async remove(w) {                                 // to the Trash, never deleted for good
       const at = where.get(w.id);
-      if (w.image) await shell.trashItem(`${at.dir}/${w.image}`).catch(() => {});
+      for (const im of w.images || []) {
+        await shell.trashItem(`${at.dir}/${im.name}`).catch(() => {});
+        const u = urls.get(im.id); if (u) URL.revokeObjectURL(u);
+        urls.delete(im.id);
+      }
       await shell.trashItem(`${at.dir}/${at.name}.json`);
       where.delete(w.id);
     },
-    async url(w) {
-      if (!w.image) return null;
-      if (!urls.has(w.id)) {
-        const bytes = await fs.readFile(`${where.get(w.id).dir}/${w.image}`);
-        urls.set(w.id, URL.createObjectURL(new Blob([bytes], { type: "image/png" })));
+    async urlFor(w, img) {
+      if (!img) return null;
+      if (!urls.has(img.id)) {
+        const bytes = await fs.readFile(`${where.get(w.id).dir}/${img.name}`);
+        urls.set(img.id, URL.createObjectURL(new Blob([bytes], { type: "image/png" })));
       }
-      return urls.get(w.id);
+      return urls.get(img.id);
     },
-    async blob(w) { return w.image ? (await fetch(await this.url(w))).blob() : null; },
+    async url(w) { return this.urlFor(w, w.images?.[0]); },
+    async urls(w) {
+      const list = w.images || [];
+      return Promise.all(list.map(async (im) => ({ ...im, url: await this.urlFor(w, im) })));
+    },
+    async blob(w) {
+      const first = w.images?.[0];
+      return first ? (await fetch(await this.urlFor(w, first))).blob() : null;
+    },
+    async blobs(w) {
+      const list = w.images || [];
+      return Promise.all(list.map(async (im) => (await fetch(await this.urlFor(w, im))).blob()));
+    },
     async reveal() { await fs.mkdir(ROOT, { recursive: true }); await shell.openPath(ROOT); },
   };
 }
 
 // ---------------------------------------------------------------- this browser
 export function browserStorage() {
-  const urls = new Map(), blobs = new Map();          // id -> blob: URL, id -> the picture itself
+  const urls = new Map(), blobs = new Map();          // imageId -> blob: URL, imageId -> Blob
   let memory = null;                                  // used only if IndexedDB is refused
+
   const open = () => new Promise((ok, bad) => {
     const r = indexedDB.open("little-wins-artifact", 1);
     r.onupgradeneeded = () => r.result.createObjectStore("wins", { keyPath: "id" });
@@ -111,46 +267,146 @@ export function browserStorage() {
   let dbp = null;
   const tx = async (mode, fn) => {
     if (memory) return fn(null)?.result;
-    try { dbp ||= open(); const db = await dbp;
+    try {
+      dbp ||= open();
+      const db = await dbp;
       return await new Promise((ok, bad) => {
         const t = db.transaction("wins", mode), req = fn(t.objectStore("wins"));
-        t.oncomplete = () => ok(req?.result); t.onerror = () => bad(t.error); t.onabort = () => bad(t.error);
+        t.oncomplete = () => ok(req?.result);
+        t.onerror = () => bad(t.error);
+        t.onabort = () => bad(t.error);
       });
-    } catch (e) { memory = new Map(); self.dispatchEvent(new CustomEvent("lwa-storage-lost")); return fn(null)?.result; }
+    } catch {
+      memory = new Map();
+      self.dispatchEvent(new CustomEvent("lwa-storage-lost"));
+      return fn(null)?.result;
+    }
   };
-  const strip = ({ blob, ...w }) => w;
+
+  function cacheRowBlobs(row, w) {
+    if (Array.isArray(row.imageBlobs) && row.imageBlobs.length) {
+      for (const item of row.imageBlobs) {
+        if (item?.id && item?.blob) {
+          blobs.set(item.id, item.blob);
+          if (!urls.has(item.id)) urls.set(item.id, URL.createObjectURL(item.blob));
+        }
+      }
+    } else if (row.blob && w.images[0]) {
+      const id = w.images[0].id;
+      blobs.set(id, row.blob);
+      if (!urls.has(id)) urls.set(id, URL.createObjectURL(row.blob));
+    }
+  }
+
+  function buildRow(w) {
+    const imageBlobs = (w.images || [])
+      .map((im) => ({ id: im.id, blob: blobs.get(im.id) || null }))
+      .filter((x) => x.blob);
+    return {
+      ...w,
+      imageBlobs,
+      blob: imageBlobs[0]?.blob || null,
+    };
+  }
+
   return {
     kind: "browser",
     get temporary() { return !!memory; },
     async list() {
       const rows = (await tx("readonly", (s) => (s ? s.getAll() : { result: [...memory.values()] }))) || [];
-      rows.forEach((r) => { if (r.blob) blobs.set(r.id, r.blob); if (r.blob && !urls.has(r.id)) urls.set(r.id, URL.createObjectURL(r.blob)); });
-      return rows.map(strip).sort(byDate);
+      return rows.map((r) => {
+        const w = normalizeWin(r);
+        cacheRowBlobs(r, w);
+        return w;
+      }).sort(byDate);
     },
-    async add({ kind, text, blob, createdAt }) {
-      const size = blob ? await toPng(blob) : null;
-      const w = fresh(kind, text, size);
-      if (createdAt) w.createdAt = createdAt;
-      if (size) { w.image = w.id + ".png"; blobs.set(w.id, size.png); urls.set(w.id, URL.createObjectURL(size.png)); }
-      const row = { ...w, blob: size ? size.png : null };
+    async add(entry) {
+      const w = fresh(entry);
+      const rawBlobs = blobListFrom(entry);
+      for (let i = 0; i < rawBlobs.length; i++) {
+        const size = await toPng(rawBlobs[i]);
+        const imgId = `${w.id}-${i}-${Math.random().toString(36).slice(2, 5)}`;
+        w.images.push({ id: imgId, name: `${imgId}.png`, width: size.width, height: size.height });
+        blobs.set(imgId, size.png);
+        urls.set(imgId, URL.createObjectURL(size.png));
+      }
+      syncDerived(w);
+      const row = buildRow(w);
       await tx("readwrite", (s) => (s ? s.put(row) : memory.set(w.id, row)));
       return w;
     },
-    async update(w, patch) {
-      Object.assign(w, patch);
-      const b = await this.blob(w);
-      const row = { ...w, blob: b };
+    async update(w, patch = {}) {
+      if ("title" in patch) w.title = String(patch.title || "").trim();
+      if ("text" in patch) w.text = String(patch.text || "").trim();
+      if ("createdAt" in patch && patch.createdAt) {
+        w.createdAt = patch.createdAt;
+        Object.assign(w, stampFields(w.createdAt));
+      }
+      if (Array.isArray(patch.removeImageIds) && patch.removeImageIds.length) {
+        const rm = new Set(patch.removeImageIds);
+        w.images = (w.images || []).filter((im) => {
+          if (rm.has(im.id)) {
+            const u = urls.get(im.id); if (u) URL.revokeObjectURL(u);
+            urls.delete(im.id);
+            blobs.delete(im.id);
+            return false;
+          }
+          return true;
+        });
+      }
+      if (Array.isArray(patch.addBlobs) && patch.addBlobs.length) {
+        for (const b of patch.addBlobs) {
+          const size = await toPng(b);
+          const imgId = `${w.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+          w.images.push({ id: imgId, name: `${imgId}.png`, width: size.width, height: size.height });
+          blobs.set(imgId, size.png);
+          urls.set(imgId, URL.createObjectURL(size.png));
+        }
+      }
+      syncDerived(w);
+      const row = buildRow(w);
       await tx("readwrite", (s) => (s ? s.put(row) : memory.set(w.id, row)));
       return w;
     },
-    async remove(w) { await tx("readwrite", (s) => (s ? s.delete(w.id) : memory.delete(w.id))); blobs.delete(w.id); },
-    async url(w) { return urls.get(w.id) || null; },
-    async blob(w) { return blobs.get(w.id) || (urls.has(w.id) ? (await fetch(urls.get(w.id))).blob() : null); },
+    async remove(w) {
+      await tx("readwrite", (s) => (s ? s.delete(w.id) : memory.delete(w.id)));
+      for (const im of w.images || []) {
+        const u = urls.get(im.id); if (u) URL.revokeObjectURL(u);
+        urls.delete(im.id);
+        blobs.delete(im.id);
+      }
+    },
+    async url(w) {
+      const first = w.images?.[0];
+      return first ? (urls.get(first.id) || null) : null;
+    },
+    async urls(w) {
+      return (w.images || []).map((im) => ({ ...im, url: urls.get(im.id) || null })).filter((x) => x.url);
+    },
+    async blob(w) {
+      const first = w.images?.[0];
+      if (!first) return null;
+      return blobs.get(first.id) || (urls.has(first.id) ? (await fetch(urls.get(first.id))).blob() : null);
+    },
+    async blobs(w) {
+      const out = [];
+      for (const im of w.images || []) {
+        const b = blobs.get(im.id) || (urls.has(im.id) ? await (await fetch(urls.get(im.id))).blob() : null);
+        if (b) out.push(b);
+      }
+      return out;
+    },
     // Some browsers will not show a blob: link inside an embedded page; the same picture as a data: link still shows.
-    async plain(w) {
-      const b = blobs.get(w.id);
+    async plain(w, imageId) {
+      const id = imageId || w.images?.[0]?.id;
+      const b = id ? blobs.get(id) : null;
       if (!b) return null;
-      return new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => bad(r.error); r.readAsDataURL(b); });
+      return new Promise((ok, bad) => {
+        const r = new FileReader();
+        r.onload = () => ok(r.result);
+        r.onerror = () => bad(r.error);
+        r.readAsDataURL(b);
+      });
     },
   };
 }
@@ -159,7 +415,8 @@ export function browserStorage() {
 export async function migrate(from, to) {
   const wins = await from.list();
   for (const w of wins) {
-    await to.add({ kind: w.kind, text: w.text, blob: await from.blob(w), createdAt: w.createdAt });
+    const allBlobs = from.blobs ? await from.blobs(w) : [];
+    await to.add({ title: w.title, text: w.text, blobs: allBlobs, createdAt: w.createdAt });
     await from.remove(w);
   }
   return wins.length;

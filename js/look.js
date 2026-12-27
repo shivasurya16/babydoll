@@ -2,7 +2,7 @@
 // opens a slip of paper with the cover colour, the page ruling, the writing, and backing up.
 import { $, prefs, ui } from "./util.js";
 import { book, loadArt } from "./book.js";
-import { placePages } from "./pages.js";
+import { placePages, repaginate } from "./pages.js";
 import { whenIdle } from "./turn.js";
 
 const flat = $("flat"), panel = $("look");
@@ -58,6 +58,7 @@ export function applyLook() {
   flat.dataset.rule = prefs.get("rule", "dots");
   const hand = prefs.get("hand", "Mansalva");
   document.documentElement.style.setProperty("--hand", `"${hand}", "Mansalva", "Noteworthy", "Bradley Hand", cursive`);
+  whenIdle(() => repaginate({ force: true }));
 }
 
 async function covers() {               // only colours whose art is published with the page
@@ -114,8 +115,8 @@ async function build() {
   const fs = fontButtons(build);
   const nm = make("input", "lname"); nm.maxLength = 28; nm.placeholder = "little wins"; nm.value = prefs.get("name", "");
   nm.onchange = () => { prefs.set("name", nm.value.trim()); api.renamed(); };
-  const keep = [make("button", "lopt", "add pictures\u2026"), make("button", "lopt", "back up"), make("button", "lopt", "restore")];
-  keep[0].onclick = () => api.pickPictures();
+  const keep = [make("button", "lopt", "add entry\u2026"), make("button", "lopt", "back up"), make("button", "lopt", "restore")];
+  keep[0].onclick = () => { closeLook(); api.writeWin(); };
   keep[1].onclick = () => api.backup(note);
   keep[2].onclick = () => api.restore(note);
   const clear = make("button", "lopt", "clear all\u2026"); keep.push(clear);

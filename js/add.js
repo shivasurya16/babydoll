@@ -34,11 +34,11 @@ export async function land(win, hold = 750) {
     slot.classList.remove("pending");                   // print and tape become part of the page
     fly.remove();
   } else {                                              // a text-only win is written onto the page
-    const words = slot.querySelector(".written");
+    const target = slot.querySelector(".written") || slot.querySelector(".etitle");
     slot.classList.remove("pending");
-    if (words) {
-      await tween(520, (k) => { words.style.clipPath = `inset(0 ${(100 * (1 - k)).toFixed(1)}% 0 0)`; });
-      words.style.clipPath = "";
+    if (target) {
+      await tween(520, (k) => { target.style.clipPath = `inset(0 ${(100 * (1 - k)).toFixed(1)}% 0 0)`; });
+      target.style.clipPath = "";
     }
     bump();
     await wait(hold);

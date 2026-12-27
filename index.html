@@ -37,23 +37,61 @@
 <div id="fx"></div>
 <div id="zoom" class="hit" hidden>
   <div id="zDim"></div>
-  <div id="zCard"><img id="zImg" alt="" draggable="false"></div>
-  <div id="zNote">
-    <textarea id="zField" rows="2" maxlength="280" placeholder="add a note" aria-label="Note"></textarea>
-    <div id="zBar"><input id="zDate" type="date" aria-label="Day of this win"><span id="zCount"></span><button id="zDel" type="button">tear it out</button><span id="zSure" hidden>remove this win? <button id="zYes" type="button">yes</button> <button id="zNo" type="button">no</button></span></div>
+  <div id="zCard">
+    <div id="zMeta">
+      <span id="zStamp"></span>
+      <input id="zDate" type="date" aria-label="Day of this entry">
+    </div>
+    <div id="zGallery" hidden></div>
+    <img id="zImg" alt="" draggable="false" hidden>
+    <input id="zTitle" type="text" maxlength="100" placeholder="title (optional)" autocomplete="off" aria-label="Title">
+    <textarea id="zField" rows="3" maxlength="2000" placeholder="What was today's little win?" aria-label="Note"></textarea>
+    <div id="zAttachRow">
+      <button id="zAddPhoto" type="button">+ add photo</button>
+      <span id="zHint">drop or paste photos with Ctrl+V</span>
+      <input id="zPick" type="file" accept="image/*" multiple hidden>
+    </div>
+    <div id="zMsg" hidden></div>
+    <div id="zBar">
+      <div id="zBarLeft">
+        <button id="zSave" type="button">save</button>
+        <button id="zCancel" type="button">cancel</button>
+        <span id="zCount"></span>
+      </div>
+      <div id="zBarRight">
+        <button id="zDel" type="button">tear it out</button>
+        <span id="zSure" hidden>remove this entry? <button id="zYes" type="button">yes</button> <button id="zNo" type="button">no</button></span>
+      </div>
+    </div>
   </div>
 </div>
 <div id="write" class="hit" hidden>
   <div id="wCard">
-    <div id="wTitle">What went well?</div>
-    <img id="wPic" alt="" hidden>
-    <textarea id="wField" rows="3" maxlength="280" aria-label="What went well?"></textarea>
-    <div id="wHelp">enter keeps it &middot; esc puts it away &middot; a picture can be pasted in</div>
+    <div id="wHead">
+      <div id="wTitle">What went well?</div>
+      <div id="wStamp"></div>
+    </div>
+    <input id="wTitleInput" type="text" maxlength="100" placeholder="title (optional)" autocomplete="off" aria-label="Title (optional)">
+    <textarea id="wField" rows="4" maxlength="2000" placeholder="What was today's little win?" aria-label="What was today's little win?"></textarea>
+    <div id="wDrop" role="group" aria-label="Optional photo attachment">
+      <div id="wPreviews" hidden></div>
+      <div id="wDropPrompt">
+        <button id="wBrowse" type="button">+ attach photo</button>
+        <span>or drop / paste (Ctrl+V) &middot; optional</span>
+      </div>
+      <input id="wPick" type="file" accept="image/*" multiple hidden>
+    </div>
+    <div id="wMsg" hidden></div>
+    <div id="wActions">
+      <button id="wSave" type="button" disabled>save entry</button>
+      <button id="wCancel" type="button">cancel</button>
+      <span id="wHelp">Ctrl+Enter saves &middot; Esc cancels</span>
+    </div>
   </div>
 </div>
 <div id="hello" class="hit" hidden>
   <div id="hTitle">hello.</div>
-  <p>This is a diary for the good moments: a kind message, a green build, a finished run. Drop or paste a screenshot on the book and it gets taped in.</p>
+  <p>This is a diary for the good moments: a kind message, a green build, a finished run. Write a quick note, drop or paste a photo, or keep both together.</p>
   <label class="hrow"><span>call it</span><input id="hName" maxlength="28" placeholder="little wins" autocomplete="off" spellcheck="false"></label>
   <div class="hrow"><span>cover</span><div id="hCovers" class="hopts"></div></div>
   <div class="hrow"><span>writing</span><div id="hFonts" class="lfonts"></div></div>
@@ -63,9 +101,5 @@
 <input id="pick" type="file" accept=".json,application/json" hidden>
 <input id="pics" type="file" accept="image/*" multiple hidden>
 <script type="module" src="js/app.js"></script>
-<script>
-  window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
-</script>
-<script defer src="/_vercel/insights/script.js"></script>
 </body>
 </html>
