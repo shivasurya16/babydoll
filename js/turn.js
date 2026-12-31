@@ -271,7 +271,7 @@ function grab(e, m) {                                     // take hold of the pa
 }
 
 flatEl.addEventListener("pointerdown", (e) => {
-  if (book.state !== "open" || e.button !== 0 || ui.modal || e.target.closest?.("#look")) return;
+  if (book.state !== "open" || e.button !== 0 || ui.modal || e.target.closest?.("#look, .addFab")) return;
   const m = metrics(), q = local(e, m);
   if (!inPage(q, m) && !T) return;
   press = { x: e.clientX, y: e.clientY, side: q.x >= m.sx ? 1 : 0, q, target: e.target, drag: false,
@@ -319,13 +319,14 @@ function lift(e) {
     release(vu, vv);
     return;
   }
+  if (p.target.closest?.(".addFab")) return;
   if (e.type !== "pointerup") return;
   const m = metrics(), c = cornerOf(m, p.side);
   if (phone()) {
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
     if (Math.abs(dx) > 30 && Math.abs(dx) > 1.2 * Math.abs(dy)) return void stepBy(dx < 0 ? 1 : -1);
     if (Math.hypot(dx, dy) > 10) return;                   // neither a swipe nor a tap
-    const plain = !p.target.closest?.(".print, .cap, .written, .plus, .aa, #look, #tailHit");
+    const plain = !p.target.closest?.(".print, .cap, .written, .etitle, .plus, .addFab, .aa, #look, #tailHit");
     if (Math.hypot(p.q.x - c.x, p.q.y - c.y) < 0.06 * m.W) return void stepBy(p.side ? 1 : -1);
     if (plain && e.clientX > innerWidth * 0.86) return void stepBy(1);
     if (plain && e.clientX < innerWidth * 0.14) return void stepBy(-1);
@@ -340,6 +341,7 @@ flatEl.addEventListener("pointercancel", lift);
 
 // Hovering a bottom corner peels the real page up under the pointer; leaving puts it back.
 function hover(e) {
+  if (e.target.closest?.("#look, .addFab")) return;
   const m = metrics(), q = local(e, m), zone = 0.06 * m.W;
   const near = [0, 1].map((side) => { const c = cornerOf(m, side); return Math.hypot(q.x - c.x, q.y - c.y); });
   if (peelBlocked && near[0] > zone * 1.3 && near[1] > zone * 1.3) peelBlocked = false;

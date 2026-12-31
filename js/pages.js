@@ -1,25 +1,44 @@
-// What is on the pages. Oldest first, four wins to a spread (two a page), then 40 blank spreads.
-// Win text is only ever set with textContent; pictures are blob: URLs from storage.
-// Each page of each spread is its own element; the spreads either side of the open one are built
-// ahead of time and parked in a hidden holder, so a page can be picked up instantly.
+// What is on the pages. Continuous vertical-flow pagination:
+// entries sit sequentially from top to bottom with compact content-driven height.
+// Each entry is measured against the actual rendered page height and width;
+// if an entry cannot fit cleanly in the remaining space, the entire entry moves to the next page.
+// Entry text is only ever set with textContent; pictures are blob: URLs from storage.
 import { $, prefs } from "./util.js";
-import { book } from "./book.js";
+import { book, geometry } from "./book.js";
+import { formatStamp } from "./storage.js";
 
-const PER = 4, BLANK = 40;
+const BLANK = 40;
 const TILT = [-1.2, 1, 1.4, -0.9];
 const TAPE = ["#d9bd85", "#8fbcae"];
-const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
-                "september", "october", "november", "december"];
 
-export const pages = { wins: [], store: null, spread: 0, pending: null };   // pending: a win whose print has not landed yet
+export const pages = {
+  wins: [],
+  store: null,
+  spread: 0,
+  pending: null,        // an entry whose print has not landed yet
+  pageList: [[]],       // array of pages; each page is an array of win objects
+  location: new Map(),  // win.id -> { spread, side, pageIndex, slotIndex }
+  layoutKey: "",
+};
 export const slots = [$("slotL"), $("slotR")];
+const flat = $("flat");
 const holder = $("pre");
 const built = new Map();                              // "spread:side" -> element
 
-export const written = () => Math.ceil(pages.wins.length / PER);          // spreads with something on them
+export const written = () => {
+  for (let i = pages.pageList.length - 1; i >= 0; i--) {
+    if (pages.pageList[i]?.length) return Math.floor(i / 2) + 1;
+  }
+  return 0;
+};
 export const spreadCount = () => Math.max(1, written()) + BLANK;
 export const latest = () => Math.max(0, written() - 1);
+export const spreadOf = (win) => (win ? (pages.location.get(win.id)?.spread ?? 0) : 0);
+export const pageOf = (win) => (win ? (pages.location.get(win.id)?.side ?? 0) : 0);
+export const pageFor = (spread) => {
+  const rightHas = pages.pageList[spread * 2 + 1]?.length > 0;
+  return rightHas ? 1 : 0;
+};
 
 const make = (tag, cls, text) => {
   const e = document.createElement(tag);
@@ -28,72 +47,257 @@ const make = (tag, cls, text) => {
   return e;
 };
 
-// A picture fits a 27 x 14.5 unit box; a note long enough to wrap takes a line of that height for itself.
-function size(img, win) {
-  const w = win.width || 4, h = win.height || 3, k = Math.min(27 / w, (win.text.length > 20 ? 12.2 : 14.5) / h);
+function shortStamp(win) {
+  const s = formatStamp(win.createdAt);
+  const day = (win.day || s.day || "").slice(0, 3).toLowerCase();
+  const time = (win.time || s.time || "").toLowerCase();
+  const dayNum = s.dayNum || String(new Date(win.createdAt).getDate());
+  return {
+    short: time ? `${day} ${dayNum} · ${time}` : `${day} ${dayNum}`,
+    full: `${win.day || s.day}, ${win.date || s.date}${time ? " · " + time : ""}`,
+  };
+}
+
+function getImages(win) {
+  if (Array.isArray(win.images) && win.images.length) return win.images;
+  if (win.image) return [{ id: `${win.id}-0`, name: win.image, width: win.width || 4, height: win.height || 3 }];
+  return [];
+}
+
+// A compact photo box sized by its natural aspect ratio so height is exact before decode.
+function size(img, firstImg, hasCaption) {
+  const w = firstImg.width || 4, h = firstImg.height || 3;
+  const maxW = 24.5;
+  const maxH = hasCaption ? 12.6 : 15.0;
+  const k = Math.min(maxW / w, maxH / h);
   img.style.width = `calc(var(--u) * ${(w * k).toFixed(2)})`;
   img.style.aspectRatio = `${w} / ${h}`;
+}
+
+function renderSlotContent(s, win, index, { loadImages = true } = {}) {
+  const images = getImages(win);
+  const hasTitle = Boolean(win.title && win.title.trim());
+  const hasText = Boolean(win.text && win.text.trim());
+  const hasCaption = hasTitle || hasText;
+  const stamp = shortStamp(win);
+  const date = make("span", "date", stamp.short);
+  date.title = stamp.full;
+
+  s.replaceChildren();
+  s.classList.remove("text", "photo-only", "mixed");
+
+  if (images.length > 0) {
+    s.classList.add(hasCaption ? "mixed" : "photo-only");
+    const firstImg = images[0];
+    const print = make("div", "print");
+    print.style.setProperty("--tilt", TILT[index % 4] + "deg");
+    if (images.length > 1) print.classList.add("stack");
+    const tape = make("div", "tape");
+    tape.style.setProperty("--tape", TAPE[index % 2]);
+    const img = make("img");
+    img.alt = win.title || win.text || "";
+    img.draggable = false;
+    size(img, firstImg, hasCaption);
+    if (loadImages) {
+      const store = pages.store;
+      img.onerror = () => {
+        const step = (img.dataset.tried = String(+(img.dataset.tried || 0) + 1));
+        const shipped = () => { if (win.id === prefs.get("example", null)) img.src = "art/example.png"; };
+        if (step === "1" && store?.plain) store.plain(win, firstImg.id).then((u) => (u ? (img.src = u) : shipped()), shipped);
+        else if (step === "1" || step === "2") { img.dataset.tried = "3"; shipped(); }
+      };
+      if (store?.urls) {
+        store.urls(win).then((list) => { if (list[0]?.url) img.src = list[0].url; }).catch(() => {});
+      } else if (store?.url) {
+        store.url(win).then((u) => { if (u) img.src = u; }).catch(() => {});
+      }
+    }
+    print.append(tape, img);
+    if (images.length > 1) {
+      const badge = make("span", "pcount", `${images.length}`);
+      badge.title = `${images.length} photos`;
+      print.append(badge);
+    }
+
+    s.append(print);
+    const cap = make("div", "cap");
+    cap.append(date);
+    if (hasTitle) cap.append(make("span", "etitle inline", win.title.trim()));
+    if (hasText) cap.append(make("span", "note", win.text.trim()));
+    s.append(cap);
+  } else {
+    s.classList.add("text");
+    const cap = make("div", "cap");
+    cap.append(date);
+    s.append(cap);
+    if (hasTitle) s.append(make("div", "etitle", win.title.trim()));
+    if (hasText) s.append(make("div", "written", win.text.trim()));
+  }
 }
 
 function slot(win, index) {
   const s = make("div", "slot");
   s.dataset.id = win.id;
+  s.dataset.index = String(index);
   if (pages.pending === win.id) s.classList.add("pending");
-  const d = new Date(win.createdAt);
-  const date = make("span", "date", `${DAYS[d.getDay()]} ${d.getDate()}`);
-  if (win.kind === "screenshot" && win.image) {
-    const print = make("div", "print");
-    print.style.setProperty("--tilt", TILT[index % 4] + "deg");
-    const tape = make("div", "tape");
-    tape.style.setProperty("--tape", TAPE[index % 2]);
-    const img = make("img");
-    img.alt = ""; img.draggable = false;
-    size(img, win);
-    const store = pages.store;
-    img.onerror = () => {                              // the link did not load: try the picture another way, once each
-      const step = (img.dataset.tried = String(+(img.dataset.tried || 0) + 1));
-      const shipped = () => { if (win.id === prefs.get("example", null)) img.src = "art/example.png"; };
-      if (step === "1" && store.plain) store.plain(win).then((u) => (u ? (img.src = u) : shipped()), shipped);
-      else if (step === "1" || step === "2") { img.dataset.tried = "3"; shipped(); }
-    };
-    store.url(win).then((u) => { if (u) img.src = u; }).catch(() => {});
-    print.append(tape, img);
-    const cap = make("div", "cap");
-    cap.append(date, win.text ? make("span", "note", win.text) : make("span", "add", "+ note"));
-    s.append(print, cap);
-  } else {                                           // a text-only win is written straight onto the page
-    s.classList.add("text");
-    s.append(make("div", "cap", null), make("div", "written", win.text));
-    s.firstChild.append(date);
-  }
+  renderSlotContent(s, win, index, { loadImages: true });
   return s;
+}
+
+// Compute live pixel metrics for left and right pages inside #flat so measurement matches reality.
+function pageMetrics(side) {
+  const O = book.meta.open;
+  const spec = side ? O.rightPage : O.leftPage;
+  const g = geometry();
+  const W = g.W || flat.offsetWidth || 900;
+  const H = g.H || flat.offsetHeight || 600;
+  const pageW = Math.max(120, Math.round(spec.w * W));
+  const pageH = Math.max(160, Math.round(spec.h * H));
+  const u = W / 100;
+
+  // Build an invisible probe matching exact page CSS padding & gap
+  const probe = make("div", "page measure " + (side ? "right" : "left"));
+  probe.style.width = pageW + "px";
+  probe.style.height = pageH + "px";
+  probe.style.position = "absolute";
+  probe.style.left = "0";
+  probe.style.top = "0";
+  probe.style.right = "auto";
+  probe.style.bottom = "auto";
+  probe.style.visibility = "hidden";
+  probe.style.pointerEvents = "none";
+
+  let monthH = 0;
+  if (side === 0) {
+    const mh = make("div", "month", "december");
+    probe.append(mh);
+    holder.append(probe);
+    const cs = getComputedStyle(probe);
+    const gap = parseFloat(cs.rowGap || cs.gap) || Math.min(22, Math.max(14, u * 1.8));
+    monthH = Math.ceil(mh.getBoundingClientRect().height) + gap;
+  } else {
+    holder.append(probe);
+  }
+
+  const cs = getComputedStyle(probe);
+  const padTop = parseFloat(cs.paddingTop) || 0;
+  const padBottom = parseFloat(cs.paddingBottom) || 0;
+  const padLeft = parseFloat(cs.paddingLeft) || 0;
+  const padRight = parseFloat(cs.paddingRight) || 0;
+  const gap = parseFloat(cs.rowGap || cs.gap) || Math.min(22, Math.max(14, u * 1.8));
+  const innerW = Math.max(80, Math.floor(pageW - padLeft - padRight));
+  const maxH = Math.max(80, Math.floor(pageH - padTop - padBottom - monthH));
+  probe.remove();
+
+  return { W, H, pageW, pageH, innerW, maxH, gap, u };
+}
+
+function measureEntryHeight(win, index, innerW) {
+  const probe = make("div", "page measure");
+  probe.style.position = "absolute";
+  probe.style.left = "0";
+  probe.style.top = "0";
+  probe.style.width = innerW + "px";
+  probe.style.height = "auto";
+  probe.style.padding = "0";
+  probe.style.border = "0";
+  probe.style.overflow = "visible";
+  probe.style.visibility = "hidden";
+  probe.style.pointerEvents = "none";
+
+  const el = make("div", "slot");
+  renderSlotContent(el, win, index, { loadImages: false });
+  probe.append(el);
+  holder.append(probe);
+  const h = Math.ceil(el.getBoundingClientRect().height);
+  probe.remove();
+  return h;
+}
+
+// Lay out all entries sequentially across pages, moving an entire entry to the next page if it won't fit.
+function paginate() {
+  const g = geometry();
+  const hand = prefs.get("hand", "Mansalva");
+  const rule = prefs.get("rule", "dots");
+  pages.layoutKey = `${Math.round(g.W)}x${Math.round(g.H)}:${hand}:${rule}`;
+
+  const leftM = pageMetrics(0);
+  const rightM = pageMetrics(1);
+  const metrics = [leftM, rightM];
+
+  const pageList = [[]];
+  const loc = new Map();
+  let pageIndex = 0;
+  let curH = 0;
+
+  for (let i = 0; i < pages.wins.length; i++) {
+    const win = pages.wins[i];
+    let side = pageIndex % 2;
+    let m = metrics[side];
+    let h = measureEntryHeight(win, pageList[pageIndex].length, m.innerW);
+    const needed = curH === 0 ? h : curH + m.gap + h;
+
+    if (curH > 0 && needed > m.maxH) {
+      pageIndex++;
+      pageList.push([]);
+      curH = 0;
+      side = pageIndex % 2;
+      m = metrics[side];
+      h = measureEntryHeight(win, 0, m.innerW);
+    }
+
+    const slotIndex = pageList[pageIndex].length;
+    pageList[pageIndex].push({ win, oversize: h > m.maxH });
+    loc.set(win.id, {
+      spread: Math.floor(pageIndex / 2),
+      side,
+      pageIndex,
+      slotIndex,
+    });
+    curH = curH === 0 ? Math.min(h, m.maxH) : curH + m.gap + h;
+  }
+
+  pages.pageList = pageList;
+  pages.location = loc;
 }
 
 // One page of one spread. side 0 = left, 1 = right.
 function build(spread, side) {
   const el = make("div", "page " + (side ? "right" : "left"));
-  const first = spread * PER + side * 2;
-  const wins = pages.wins.slice(first, first + 2);
+  const pageIndex = spread * 2 + side;
+  const items = pages.pageList[pageIndex] || [];
+
   if (side === 0) {
-    const lead = pages.wins[spread * PER];
-    el.append(make("div", "month", lead ? MONTHS[new Date(lead.createdAt).getMonth()] : ""));
+    const leadItem = items[0] || pages.pageList[spread * 2 + 1]?.[0];
+    el.append(make("div", "month", leadItem ? formatStamp(leadItem.win.createdAt).month : ""));
   }
-  wins.forEach((w, i) => el.append(slot(w, side * 2 + i)));
-  for (let i = wins.length; i < 2; i++) {
-    const s = make("div", "slot empty");
-    if (first + i === pages.wins.length) {             // the next free place: a pencilled frame that takes a picture
-      s.classList.add("next");
-      const b = make("div", "plus");
-      b.append(make("span", "cross", "+"), make("span", null, "add a win"));
-      s.append(b);
-    }
+
+  items.forEach(({ win, oversize }, i) => {
+    const s = slot(win, side * 2 + i);
+    if (oversize) s.classList.add("oversize");
     el.append(s);
-  }
+  });
+
   const onlyExample = pages.wins.length === 1 && pages.wins[0].id === prefs.get("example", null);
-  if ((!pages.wins.length || onlyExample) && spread === 0 && side === 1)
-    el.append(make("div", "firstline", onlyExample ? "that one is an example. drop a screenshot on the book and yours gets taped in here"
-      : "drop a screenshot on the book and it gets taped in here"));
-  if (side === 1) el.append(make("div", "aa", "Aa"));
+  if ((!pages.wins.length || onlyExample) && spread === 0 && side === 1 && items.length === 0) {
+    el.append(make("div", "firstline", onlyExample
+      ? "that one is an example. tap + add entry below to write a note or attach a photo"
+      : "tap + add entry below to write a note, attach a photo, or keep both together"));
+  }
+
+  if (side === 1) {
+    el.append(make("div", "aa", "Aa"));
+    const fab = make("button", "addFab", null);
+    fab.type = "button";
+    fab.setAttribute("aria-label", "Add entry");
+    fab.title = "Add entry";
+    fab.append(make("span", "cross", "+"), make("span", null, "add entry"));
+    fab.addEventListener("click", (e) => {
+      e.stopPropagation();
+      document.dispatchEvent(new CustomEvent("lwa-add-entry"));
+    });
+    el.append(fab);
+  }
 
   el.dataset.spread = spread;
   return el;
@@ -114,7 +318,7 @@ export function tidy() {
     for (const side of [0, 1]) { keep.add(s + ":" + side); pageEl(s, side); }
   }
   for (const [key, el] of built) if (!keep.has(key)) { el.remove(); built.delete(key); }
-  $("flat").classList.toggle("marked", pages.spread === latest());   // the ribbon keeps your place: the latest spread
+  flat.classList.toggle("marked", pages.spread === latest());   // the ribbon keeps your place: the latest spread
 }
 
 export function show(spread = pages.spread) {
@@ -134,27 +338,46 @@ export function placePages() {
   }
 }
 
-// Only call when no page is in the air (turn.js whenIdle).
-export function setWins(wins, store, { jump = true } = {}) {
-  pages.wins = wins; pages.store = store;
+function rebuildPages(targetSpread) {
+  paginate();
   for (const el of built.values()) el.remove();
   built.clear();
   slots.forEach((s) => s.replaceChildren());
-  show(jump ? latest() : pages.spread);
+  show(targetSpread);
+}
+
+// Only call when no page is in the air (turn.js whenIdle).
+export function setWins(wins, store, { jump = true, focusWin = null } = {}) {
+  pages.wins = wins;
+  pages.store = store;
+  paginate();
+  const target = focusWin ? spreadOf(focusWin) : (jump ? latest() : pages.spread);
+  for (const el of built.values()) el.remove();
+  built.clear();
+  slots.forEach((s) => s.replaceChildren());
+  show(target);
+}
+
+export function repaginate({ force = false, focusWin = null } = {}) {
+  if (!pages.store) return;
+  const g = geometry();
+  const hand = prefs.get("hand", "Mansalva");
+  const rule = prefs.get("rule", "dots");
+  const nextKey = `${Math.round(g.W)}x${Math.round(g.H)}:${hand}:${rule}`;
+  if (!force && nextKey === pages.layoutKey) return;
+  const target = focusWin ? spreadOf(focusWin) : pages.spread;
+  rebuildPages(target);
+  if (focusWin) show(spreadOf(focusWin));
 }
 
 export const slotFor = (id) => slots.map((s) => [...s.querySelectorAll(".slot[data-id]")].find((e) => e.dataset.id === id)).find(Boolean);
 
-// A note changed: rewrite just that caption, wherever the win is built.
+// An entry changed (text, title, photos added/removed): recalculate flow so it never clips or overlaps.
 export function patchCaption(win) {
-  for (const el of document.querySelectorAll(".slot[data-id]")) {
-    if (el.dataset.id !== win.id) continue;
-    const words = el.querySelector(".written"), cap = el.querySelector(".cap");
-    if (words) words.textContent = win.text;
-    else if (cap) {
-      cap.replaceChildren(cap.firstChild, win.text ? make("span", "note", win.text) : make("span", "add", "+ note"));
-      const img = el.querySelector(".print img");
-      if (img) size(img, win);
-    }
-  }
+  if (!pages.store) return;
+  paginate();
+  for (const el of built.values()) el.remove();
+  built.clear();
+  slots.forEach((s) => s.replaceChildren());
+  show(spreadOf(win));
 }

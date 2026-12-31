@@ -1,13 +1,14 @@
 // Little Wins Artifact. One page, one window: shut book, open diary and everything between are states of it.
 import { $, clamp, lerp, easeInOutCubic, tween, prefs, wait, ui, phone, deviceWord } from "./util.js";
 import { book, SIZES, restPx, loadArt, draw, geometry, open, close, onBook, flash, stamp } from "./book.js";
-import { browserStorage, fileStorage, migrate } from "./storage.js";
-import { pages, setWins, placePages, show, latest, spreadCount } from "./pages.js";
+import { browserStorage, fileStorage, migrate, formatStamp } from "./storage.js";
+import { pages, setWins, placePages, show, latest, spreadCount, spreadOf, pageOf, pageFor, repaginate } from "./pages.js";
 import { whenIdle, settled, flip, flipTo, turning, onStep, debug as turnDebug } from "./turn.js";
 import { initZoom, openZoom } from "./zoom.js";
 import { land } from "./add.js";
 import { initLook, closeLook, coverHex } from "./look.js";
 import { hello, helloAction, greeting } from "./hello.js";
+import { trackerLock } from "./tracker-lock.js";
 
 const bookEl = $("book"), hint = $("hint");
 const OPTIONS = { frame: false, transparent: true, hasShadow: false, dragHeight: 0,
@@ -70,7 +71,11 @@ function place() {
   hint.style.top = book.rest.y + book.size * 0.985 + "px";
   hint.style.width = book.size + "px";
 }
-addEventListener("resize", () => { if (book.state !== "moving") settle(); });
+addEventListener("resize", () => {
+  if (book.state === "moving") return;
+  settle();
+  if (book.state === "open") whenIdle(() => repaginate());
+});
 
 // ---------------------------------------------------------------- click-through (installed app)
 // The window covers the work area and ignores the mouse, except over the book or anything marked .hit.
@@ -111,7 +116,6 @@ async function watchCursor() {
   }
 }
 
-// ---------------------------------------------------------------- open and close
 // ---------------------------------------------------------------- a phone shows one page at a time
 // The open book is wider than the window there, and slides under it from one page to the other.
 let panRun = 0, panAim = null;                        // panAim: where a slide in progress is heading
@@ -121,9 +125,7 @@ function panTo(v, ms = 420) {
   if (!phone() || from === v) { book.pan = v; return Promise.resolve(); }
   return tween(ms, (k) => { if (id === panRun) { book.pan = lerp(from, v, easeInOutCubic(k)); draw(); } });
 }
-const pageOf = (w) => (Math.max(0, app.wins.indexOf(w)) % 4 < 2 ? 0 : 1);
-// The page with the next free place on a spread (or its last win, if it is full).
-const pageFor = (spread) => (clamp(app.wins.length - spread * 4, 0, 4) < 2 ? 0 : 1);
+// On a phone one page shows at a time; spreadOf / pageOf / pageFor come from pages.js dynamic flow.
 // A swipe or an edge tap: to the other page of this spread, or a real turn to the next one.
 // Turning back from the very first page shuts the cover.
 onStep((dir) => {
@@ -138,24 +140,52 @@ onStep((dir) => {
   else closeDiary();
 });
 
+let bookBusy = false;
+let bookSync = Promise.resolve();
+
+function runBookSync(fn) {
+  const next = bookSync.then(async () => {
+    bookBusy = true;
+    try {
+      return await fn();
+    } finally {
+      bookBusy = false;
+    }
+  });
+  bookSync = next.catch(() => {});
+  return next;
+}
+
 async function openDiary() {
-  if (book.state !== "shut" || ui.modal) return;
-  book.pan = panAim = pageFor(pages.spread);
-  setIgnore(false);
-  const hovered = bookEl.classList.contains("hover");
-  bookEl.classList.remove("hover");
-  await open({ hovered });
+  if (bookBusy || trackerLock.isTransitioning() || book.state !== "shut" || ui.modal) return;
+  const needsAuth = !trackerLock.isUnlocked();
+  if (needsAuth) {
+    concealDiaryContent();
+  }
+  await runBookSync(async () => {
+    if (book.state !== "shut") return;
+    setIgnore(false);
+    const hovered = bookEl.classList.contains("hover");
+    bookEl.classList.remove("hover");
+    if (!(await open({ hovered }))) return;
+    if (needsAuth && !trackerLock.isUnlocked()) {
+      // Only reveal the PIN screen after the full opening animation finishes.
+      return;
+    }
+    whenIdle(() => { repaginate(); book.pan = panAim = pageFor(pages.spread); draw(); });
+  });
+  if (needsAuth && !trackerLock.isUnlocked() && book.state === "open") {
+    trackerLock.requireUnlock();
+  }
 }
+
 async function closeDiary() {
-  if (book.state !== "open" || ui.modal) return;
-  closeLook();
-  await settled();                                    // a page in the air lands first
-  if (!(await close())) return;
-  settle();
-  if (app.overlay && !pointerOn) setIgnore(true);
+  if (bookBusy || trackerLock.isTransitioning() || book.state !== "open" || ui.modal) return;
+  await trackerLock.lock("manual");
 }
-addEventListener("keydown", (e) => { if (e.key === "Escape" && !ui.modal) closeDiary(); });
-bookEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && book.state === "shut") { e.preventDefault(); openDiary(); } });
+
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !ui.modal && !bookBusy && trackerLock.isUnlocked()) closeDiary(); });
+bookEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && book.state === "shut" && !bookBusy) { e.preventDefault(); openDiary(); } });
 // A click on the desk closes the book, but only a plain click that both starts and ends clear of it:
 // a page dragged past the edge, or a corner clicked a hair outside, does not count.
 const clearOfBook = (x, y) => {
@@ -176,7 +206,7 @@ $("desk").addEventListener("click", (e) => {
 // The ribbon's tail: a click turns to the latest page.
 $("tailHit").addEventListener("click", (e) => {
   e.stopPropagation();
-  if (book.state !== "open" || ui.modal) return;
+  if (book.state !== "open" || ui.modal || !trackerLock.isUnlocked()) return;
   whenIdle(() => { flipTo(latest()); panTo(pageFor(latest()), 620); });
 });
 
@@ -208,10 +238,9 @@ const release = (e) => {
 bookEl.addEventListener("pointerup", release);
 bookEl.addEventListener("pointercancel", release);
 
-// ---------------------------------------------------------------- adding a win: drop, paste, write
+// ---------------------------------------------------------------- adding an entry: text-only, photo-only, or both
 let chain = Promise.resolve();
 const byDate = (a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0);
-const spreadOf = (w) => Math.floor(Math.max(0, app.wins.indexOf(w)) / 4);
 // When a picture is from. A date in the file's name wins ("Screenshot 2026-11-23 at 4.58.30 PM.png", or any
 // name with 2026-11-23 in it), then the file's own date; one made just now is simply dated now.
 function taken(file) {
@@ -237,7 +266,7 @@ async function keep(entry, how = "show") {
     say("could not keep that: " + (err.message || err));
   }
 }
-// Several pictures at once all go in, in order. The last few are taped in one after another; a long run before them is not played out.
+// Several pictures dropped directly on the book: each becomes a photo-only entry in order.
 async function addPictures(files) {
   const now = new Date().toISOString();
   const list = [...files].map((f) => ({ f, at: taken(f) })).sort((a, b) => ((a.at || now) < (b.at || now) ? -1 : (a.at || now) > (b.at || now) ? 1 : 0));
@@ -245,7 +274,7 @@ async function addPictures(files) {
   for (let i = 0; i < list.length; i++) {
     if (from > 0 && i < from) say(`taping in ${i + 1} of ${list.length}\u2026`, 0);
     else if (from > 0 && i === from) say("");
-    await keep({ kind: "screenshot", text: "", blob: list[i].f, createdAt: list[i].at }, i < from ? "quiet" : i < list.length - 1 ? "quick" : "show");
+    await keep({ title: "", text: "", blobs: [list[i].f], createdAt: list[i].at }, i < from ? "quiet" : i < list.length - 1 ? "quick" : "show");
   }
   const got = app.wins.length - before;
   if (got < list.length) say(`${list.length - got} of those ${list.length} pictures could not be kept`, 8000);
@@ -254,11 +283,14 @@ function addWin(data) {
   const files = [...(data.files || [])].filter((f) => f.type.startsWith("image/"));
   const text = files.length ? "" : (data.getData("text/plain") || "").trim();
   if (!files.length && !text) { flash("shake"); return; }
-  return files.length ? addPictures(files) : keep({ kind: "note", text: text.slice(0, 2000) });
+  return files.length ? addPictures(files) : keep({ title: "", text: text.slice(0, 2000), blobs: [] });
 }
-$("flat").addEventListener("lwa-press", (e) => {      // the pencilled frame on the next free place
+document.addEventListener("lwa-add-entry", () => {
+  if (!ui.modal && trackerLock.isUnlocked()) writeWin();
+});
+$("flat").addEventListener("lwa-press", (e) => {
   const t = e.detail.target;
-  if (t instanceof Element && !ui.modal && t.closest(".slot.next .plus")) pickPictures();
+  if (t instanceof Element && !ui.modal && trackerLock.isUnlocked() && t.closest(".slot.next .plus, .addFab")) writeWin();
 });
 function pickPictures() {
   const input = $("pics");
@@ -276,12 +308,13 @@ async function showAdd(w, quick) {
     await settled();
     pages.pending = w.id;
     if (wasShut) {                                    // it opens at the page the win goes on
-      setWins(app.wins, app.store);
+      setWins(app.wins, app.store, { focusWin: w });
       show(spreadOf(w));
       book.pan = panAim = pageOf(w);
       setIgnore(false);
       bookEl.classList.remove("hover");
       await open({ ms: 800 });
+      whenIdle(() => { repaginate({ focusWin: w }); book.pan = panAim = pageOf(w); draw(); });
     } else {                                          // already open: one real turn to that page, if it is elsewhere
       setWins(app.wins, app.store, { jump: false });
       await Promise.all([flipTo(spreadOf(w)), panTo(pageOf(w), 620)]);
@@ -291,45 +324,150 @@ async function showAdd(w, quick) {
   } finally { pages.pending = null; ui.modal--; }
 }
 
-// "What went well?": a slip of paper in the page (there are no extra windows).
-const wEl = $("write"), wField = $("wField"), wPic = $("wPic");
-let wBlob = null;
+// ---------------------------------------------------------------- flexible add entry editor (text, photo, or both)
+const wEl = $("write"), wCard = $("wCard"), wStamp = $("wStamp"),
+      wTitleInput = $("wTitleInput"), wField = $("wField"),
+      wDrop = $("wDrop"), wPreviews = $("wPreviews"), wBrowse = $("wBrowse"), wPick = $("wPick"),
+      wMsg = $("wMsg"), wSave = $("wSave"), wCancel = $("wCancel");
+let wPhotos = [];                                     // [{ id, blob, url }]
+
+function hasWriteContent() {
+  return Boolean(wTitleInput.value.trim() || wField.value.trim() || wPhotos.length > 0);
+}
+function updateWriteSave() {
+  const ok = hasWriteContent();
+  wSave.disabled = !ok;
+  if (ok && wMsg.textContent) { wMsg.hidden = true; wMsg.textContent = ""; }
+}
+function renderWritePreviews() {
+  wPreviews.replaceChildren();
+  wPreviews.hidden = wPhotos.length === 0;
+  for (const ph of wPhotos) {
+    const wrap = document.createElement("div");
+    wrap.className = "wThumb";
+    const img = document.createElement("img");
+    img.src = ph.url;
+    img.alt = "";
+    img.draggable = false;
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "wThumbRm";
+    rm.title = "remove photo";
+    rm.setAttribute("aria-label", "Remove photo");
+    rm.textContent = "×";
+    rm.onclick = () => {
+      URL.revokeObjectURL(ph.url);
+      wPhotos = wPhotos.filter((x) => x.id !== ph.id);
+      renderWritePreviews();
+      updateWriteSave();
+    };
+    wrap.append(img, rm);
+    wPreviews.append(wrap);
+  }
+}
+function attachWriteFiles(files) {
+  const imgs = [...files].filter((f) => f.type && f.type.startsWith("image/"));
+  if (!imgs.length) return;
+  for (const blob of imgs) {
+    const id = "w-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+    wPhotos.push({ id, blob, url: URL.createObjectURL(blob) });
+  }
+  renderWritePreviews();
+  updateWriteSave();
+}
+function clearWritePhotos() {
+  for (const ph of wPhotos) URL.revokeObjectURL(ph.url);
+  wPhotos = [];
+  renderWritePreviews();
+}
+
 function writeWin() {
-  if (ui.modal || book.state === "moving" || !wEl.hidden) return;
+  if (ui.modal || !trackerLock.isUnlocked() || book.state === "moving" || !wEl.hidden) return;
   ui.modal++;
-  wBlob = null; wPic.hidden = true; wPic.removeAttribute("src"); wField.value = "";
+  clearWritePhotos();
+  wTitleInput.value = "";
+  wField.value = "";
+  wMsg.hidden = true;
+  wMsg.textContent = "";
+  const s = formatStamp(new Date());
+  wStamp.textContent = `${s.day}, ${s.date} · ${s.time}`;
+  updateWriteSave();
   wEl.hidden = false;
   setIgnore(false);
   wField.focus();
 }
 function endWrite(save) {
   if (wEl.hidden) return;
-  wEl.hidden = true; ui.modal--;
-  const text = wField.value.trim(), blob = wBlob;
-  wBlob = null;
+  const title = wTitleInput.value.trim();
+  const text = wField.value.trim();
+  if (save && !title && !text && !wPhotos.length) {
+    wMsg.textContent = "write a note or attach a photo first";
+    wMsg.hidden = false;
+    return;
+  }
+  const blobs = wPhotos.map((p) => p.blob);
+  clearWritePhotos();
+  wEl.hidden = true;
+  ui.modal--;
   if (app.overlay && !pointerOn && book.state === "shut") setIgnore(true);
-  if (save && (blob || text)) keep(blob ? { kind: "screenshot", text, blob } : { kind: "note", text });
+  if (save && (title || text || blobs.length)) {
+    keep({ title, text, blobs });
+  }
 }
-wField.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); endWrite(true); }
+
+wTitleInput.addEventListener("input", updateWriteSave);
+wField.addEventListener("input", updateWriteSave);
+wTitleInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); endWrite(true); }
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endWrite(false); }
 });
-wField.addEventListener("paste", (e) => {
-  const file = [...(e.clipboardData?.files || [])].find((f) => f.type.startsWith("image/"));
-  if (!file) return;
-  e.preventDefault();
-  wBlob = file; wPic.src = URL.createObjectURL(file); wPic.hidden = false;
+wField.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); endWrite(true); }
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endWrite(false); }
 });
-wEl.addEventListener("pointerdown", (e) => { if (e.target === wEl) endWrite(true); });
+wEl.addEventListener("paste", (e) => {
+  if (wEl.hidden) return;
+  const files = [...(e.clipboardData?.files || [])].filter((f) => f.type && f.type.startsWith("image/"));
+  if (!files.length) return;
+  e.preventDefault();
+  attachWriteFiles(files);
+});
+wBrowse.addEventListener("click", () => {
+  wPick.value = "";
+  wPick.click();
+});
+wPick.addEventListener("change", () => {
+  if (wPick.files?.length) attachWriteFiles(wPick.files);
+});
+wCard.addEventListener("dragover", (e) => {
+  if (wEl.hidden) return;
+  e.preventDefault();
+  e.stopPropagation();
+  wDrop.classList.add("drag");
+});
+wCard.addEventListener("dragleave", (e) => {
+  if (!wCard.contains(e.relatedTarget)) wDrop.classList.remove("drag");
+});
+wCard.addEventListener("drop", (e) => {
+  if (wEl.hidden) return;
+  e.preventDefault();
+  e.stopPropagation();
+  wDrop.classList.remove("drag");
+  attachWriteFiles(e.dataTransfer?.files || []);
+});
+wSave.addEventListener("click", () => endWrite(true));
+wCancel.addEventListener("click", () => endWrite(false));
+wEl.addEventListener("pointerdown", (e) => { if (e.target === wEl) endWrite(false); });
+addEventListener("keydown", (e) => { if (!wEl.hidden && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endWrite(false); } }, true);
 
 addEventListener("dragover", (e) => { e.preventDefault(); point(e.clientX, e.clientY); });
 addEventListener("drop", (e) => {
   e.preventDefault();
-  if (ui.modal || (book.state === "shut" && !onBook(e.clientX, e.clientY))) return;
+  if (ui.modal || !trackerLock.isUnlocked() || (book.state === "shut" && !onBook(e.clientX, e.clientY))) return;
   addWin(e.dataTransfer);
 });
 addEventListener("paste", (e) => {
-  if (e.target.closest?.("input, textarea, [contenteditable]") || ui.modal) return;
+  if (e.target.closest?.("input, textarea, [contenteditable]") || ui.modal || !trackerLock.isUnlocked()) return;
   addWin(e.clipboardData);
 });
 
@@ -362,10 +500,22 @@ async function backup(note) {
   if (!app.wins.length) return note("nothing to back up yet");
   note("gathering your wins\u2026");
   try {
-    const out = { app: "little-wins-artifact", version: 1, exported: new Date().toISOString(), wins: [] };
+    const out = { app: "little-wins-artifact", version: 2, exported: new Date().toISOString(), wins: [] };
     for (const w of app.wins) {
-      const b = await app.store.blob(w).catch(() => null);
-      out.wins.push({ createdAt: w.createdAt, kind: w.kind, text: w.text, image: b ? await dataUrl(b) : null });
+      const bs = app.store.blobs ? await app.store.blobs(w).catch(() => []) : [];
+      const imgs = [];
+      for (const b of bs) imgs.push(await dataUrl(b));
+      out.wins.push({
+        createdAt: w.createdAt,
+        date: w.date,
+        day: w.day,
+        time: w.time,
+        kind: w.kind,
+        title: w.title || "",
+        text: w.text || "",
+        images: imgs,
+        image: imgs[0] || null,
+      });
     }
     const data = new Blob([JSON.stringify(out)], { type: "application/json" });
     const filename = `little-wins-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -374,9 +524,9 @@ async function backup(note) {
       try { await dl.save({ filename, data }); return note(`backed up ${out.wins.length} wins`); }
       catch (e) { if (e?.code === "declined") return note("not saved"); }
     }
-    const a = document.createElement("a");              // where the page may not save files itself
+    const a = document.createElement("a");
     a.href = URL.createObjectURL(data); a.download = filename; a.click();
-    note("if no file appeared, this view cannot save files: open the diary on claude.ai to back up");
+    note(`backed up ${out.wins.length} wins`);
   } catch (e) { note("could not back up: " + (e.message || e)); }
 }
 function restore(note) {
@@ -390,9 +540,13 @@ function restore(note) {
       if (data?.app !== "little-wins-artifact" || !Array.isArray(data.wins)) throw new Error("that is not a Little Wins backup");
       let n = 0;
       for (const w of data.wins) {
-        if (app.wins.some((x) => x.createdAt === w.createdAt && x.kind === w.kind && x.text === (w.text || ""))) continue;
-        await app.store.add({ kind: w.kind === "screenshot" ? "screenshot" : "note", text: String(w.text || "").slice(0, 2000),
-                              blob: w.image ? fromDataUrl(w.image) : null, createdAt: w.createdAt });
+        const title = String(w.title || "").slice(0, 100);
+        const text = String(w.text || "").slice(0, 2000);
+        if (app.wins.some((x) => x.createdAt === w.createdAt && (x.title || "") === title && (x.text || "") === text)) continue;
+        const rawUrls = Array.isArray(w.images) && w.images.length ? w.images : (w.image ? [w.image] : []);
+        const blobs = rawUrls.filter(Boolean).map(fromDataUrl);
+        if (!title && !text && !blobs.length) continue;
+        await app.store.add({ title, text, blobs, createdAt: w.createdAt });
         n++;
       }
       await loadWins();
@@ -404,7 +558,9 @@ function restore(note) {
 
 initZoom({
   find: (id) => app.wins.find((w) => w.id === id),
-  save: (w, text) => app.store.update(w, { text }),
+  urls: (w) => (app.store.urls ? app.store.urls(w) : Promise.resolve([])),
+  save: (w, patch) => app.store.update(w, patch),
+  isProtected: () => trackerLock.isProtected(),
   async redate(w, createdAt) {                        // the win moves to its new day, and the book turns to it
     try { await app.store.update(w, { createdAt }); } catch (e) { return say("could not change that day: " + (e.message || e)); }
     app.wins.sort(byDate);
@@ -418,7 +574,12 @@ initZoom({
   },
 });
 initLook({
-  backup, restore, pickPictures,
+  backup, restore, pickPictures, writeWin,
+  isProtected: () => trackerLock.isProtected(),
+  setPin: () => trackerLock.openSetupFromSettings(),
+  changePin: () => trackerLock.openChangePin(),
+  removePin: () => trackerLock.openRemovePin(),
+  lock: () => { closeLook(); trackerLock.lock("manual"); },
   count: () => app.wins.length,
   kept: () => (app.store.kind === "files" ? "they go to the Trash." : "this cannot be undone, so back up first if you want them."),
   async clearAll() {
@@ -558,22 +719,116 @@ async function lightUp() {
 addEventListener("lwa-storage-lost", () => say("this browser will not keep wins after you close the page", 0));
 await loadArt(prefs.get("cover", "black")).catch(() => loadArt("black"));   // a cover whose art is not here yet
 placePages();
-document.fonts?.ready.then(() => { if (book.state === "shut") settle(); });   // the card's height changes with its font
+document.fonts?.ready.then(() => { if (book.state === "shut") settle(); else whenIdle(() => repaginate({ force: true })); });
 await hello({ open: openDiary, done() { settle(); whenIdle(() => setWins(app.wins, app.store, { jump: false })); } });
 settle();
 // test hook: hold the motion at any point, and look at state
 window.__lwa = { app, book, pages, writeWin, ui, turn: turnDebug, pose(v) { book.state = v >= 1 ? "open" : v > 0 ? "moving" : "shut"; bookEl.classList.toggle("busy", v > 0); book.t = v; draw(); } };
-await loadWins();
-// An empty diary gets one example win taped in, once, so it is clear what goes here. It can be removed like any other.
-if (!app.wins.length && !prefs.get("example", null)) {
-  try {
-    const blob = await (await fetch("art/example.png")).blob();
-    const w = await app.store.add({ kind: "screenshot", text: "this made my week", blob });
-    prefs.set("example", w.id);
-    await loadWins();
-  } catch { /* the diary just starts empty */ }
+async function ensureDiaryLoaded() {
+  await loadWins();
+  // An empty diary gets one example win taped in, once, so it is clear what goes here. It can be removed like any other.
+  if (!app.wins.length && !prefs.get("example", null)) {
+    try {
+      const blob = await (await fetch("art/example.png")).blob();
+      const w = await app.store.add({ title: "", text: "this made my week", blobs: [blob] });
+      prefs.set("example", w.id);
+      await loadWins();
+    } catch { /* the diary just starts empty */ }
+  }
+}
+
+function concealDiaryContent() {
+  closeLook();
+  if (!wEl.hidden) endWrite(false);
+  const zEl = $("zoom");
+  if (zEl && !zEl.hidden) $("zCancel")?.click();
+  if (trackerLock.isProtected()) prefs.set("draft", null);
+  app.wins = [];
+  whenIdle(() => setWins([], app.store, { jump: false }));
+}
+
+async function closeBookForLock() {
+  if (trackerLock.isProtected()) {
+    concealDiaryContent();
+  } else {
+    closeLook();
+    if (!wEl.hidden) endWrite(false);
+    const zEl = $("zoom");
+    if (zEl && !zEl.hidden) $("zCancel")?.click();
+  }
+  await runBookSync(async () => {
+    await settled();
+    if (book.state === "open") {
+      await close();
+      settle();
+      if (app.overlay && !pointerOn) setIgnore(true);
+    }
+  });
+}
+
+async function openBookForUnlock() {
+  await runBookSync(async () => {
+    setIgnore(false);
+    if (book.state === "shut") {
+      const hovered = bookEl.classList.contains("hover");
+      bookEl.classList.remove("hover");
+      await open({ hovered });
+    }
+    await ensureDiaryLoaded();
+    await settled();
+    setWins(app.wins, app.store, { jump: false });
+    repaginate();
+    book.pan = panAim = pageFor(pages.spread);
+    draw();
+    if (!trackerLock.isProtected()) {
+      const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
+      if (at >= 0) {
+        whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); });
+      }
+    }
+  });
+}
+
+trackerLock.init({
+  async onUnlock() {
+    await openBookForUnlock();
+  },
+  async onLock() {
+    await closeBookForLock();
+  },
+  async migrateEncryptAll() {
+    if (app.store.migrateEncryptAll) {
+      await app.store.migrateEncryptAll();
+    }
+  },
+  async migrateDecryptAll() {
+    if (app.store.migrateDecryptAll) {
+      await app.store.migrateDecryptAll();
+    }
+  },
+  async migrateFromLegacy(legacyDek) {
+    if (app.store.migrateFromLegacy) {
+      await app.store.migrateFromLegacy(legacyDek);
+    }
+  },
+  clearMemoryCache() {
+    app.store.lockCache?.();
+  },
+  onProtectionStateChange(enabled) {
+    if (enabled) prefs.set("draft", null);
+  },
+});
+
+const hasSession = await trackerLock.checkSession();
+if (hasSession) {
+  await ensureDiaryLoaded();
+} else {
+  app.wins = [];
+  setWins([], app.store, { jump: false });
 }
 await lightUp().catch(() => {});
-// A new version reloads the page: a half-typed note comes back where it was.
-const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
-if (at >= 0 && book.state === "shut") { await openDiary(); whenIdle(() => { show(Math.floor(at / 4)); openZoom(draft.id, draft.text); }); }
+// A new version reloads the page: a half-typed note comes back where it was when already unlocked.
+if (hasSession) {
+  const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
+  if (at >= 0 && book.state === "shut") { await openDiary(); whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); }); }
+}

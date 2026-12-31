@@ -2,7 +2,7 @@
 // opens a slip of paper with the cover colour, the page ruling, the writing, and backing up.
 import { $, prefs, ui } from "./util.js";
 import { book, loadArt } from "./book.js";
-import { placePages } from "./pages.js";
+import { placePages, repaginate } from "./pages.js";
 import { whenIdle } from "./turn.js";
 
 const flat = $("flat"), panel = $("look");
@@ -58,12 +58,14 @@ export function applyLook() {
   flat.dataset.rule = prefs.get("rule", "dots");
   const hand = prefs.get("hand", "Mansalva");
   document.documentElement.style.setProperty("--hand", `"${hand}", "Mansalva", "Noteworthy", "Bradley Hand", cursive`);
+  whenIdle(() => repaginate({ force: true }));
 }
 
-async function covers() {               // only colours whose art is published with the page
+async function covers() {               // only colours whose art is published with the page (or procedural fallback when missing)
   if (!have) {
     const ok = await Promise.all(Object.keys(COVERS).map((c) => fetch(`art/out/${c}-open-plain.webp`, { method: "HEAD" }).then((r) => r.ok, () => false)));
-    have = Object.keys(COVERS).filter((_, i) => ok[i]);
+    const found = Object.keys(COVERS).filter((_, i) => ok[i]);
+    have = found.length ? found : Object.keys(COVERS);
   }
   return have;
 }
@@ -114,8 +116,8 @@ async function build() {
   const fs = fontButtons(build);
   const nm = make("input", "lname"); nm.maxLength = 28; nm.placeholder = "little wins"; nm.value = prefs.get("name", "");
   nm.onchange = () => { prefs.set("name", nm.value.trim()); api.renamed(); };
-  const keep = [make("button", "lopt", "add pictures\u2026"), make("button", "lopt", "back up"), make("button", "lopt", "restore")];
-  keep[0].onclick = () => api.pickPictures();
+  const keep = [make("button", "lopt", "add entry\u2026"), make("button", "lopt", "back up"), make("button", "lopt", "restore")];
+  keep[0].onclick = () => { closeLook(); api.writeWin(); };
   keep[1].onclick = () => api.backup(note);
   keep[2].onclick = () => api.restore(note);
   const clear = make("button", "lopt", "clear all\u2026"); keep.push(clear);
@@ -128,11 +130,20 @@ async function build() {
     yes.onclick = async () => { note("clearing\u2026"); note(await api.clearAll()); };
   };
   if (api.folder()) { const b = make("button", "lopt", "open folder"); b.onclick = () => api.folder()(); keep.push(b); }
+  const security = [];
+  if (api.isProtected?.()) {
+    if (api.changePin) { const b = make("button", "lopt", "change PIN\u2026"); b.onclick = () => { closeLook(); api.changePin(); }; security.push(b); }
+    if (api.removePin) { const b = make("button", "lopt", "remove PIN\u2026"); b.onclick = () => { closeLook(); api.removePin(); }; security.push(b); }
+    if (api.lock) { const b = make("button", "lopt", "lock tracker"); b.title = "Ctrl+Shift+L"; b.onclick = () => api.lock(); security.push(b); }
+  } else if (api.setPin) {
+    const b = make("button", "lopt", "set PIN\u2026"); b.onclick = () => { closeLook(); api.setPin(); }; security.push(b);
+  }
   const desk = (await api.desk()).map((x) => { const b = make("button", "lopt", x.label); b.classList.toggle("on", x.on);
     b.onclick = async () => { if (!b.classList.contains("on")) b.classList.toggle("on", await x.ask()); }; return b; });
   status = make("div", "lstatus", api.where());
   panel.replaceChildren(row("name", [nm]), row("cover", cs, "mid"), row("pages", rs), row("writing", fs, "fonts"),
                         row("wins", keep, "sect first"), status);
+  if (security.length) status.before(row("security", security, "sect stack"));
   if (desk.length) status.before(row("desktop", desk, "sect stack"));
   const sz = api.sizes();                               // only on the real desktop: on the page's own desk it fills the picture
   if (sz) status.before(row("size", sz.all.map((s) => { const b = make("button", "lopt", s); b.dataset.size = s; b.classList.toggle("on", s === sz.now);

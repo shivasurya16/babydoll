@@ -49,30 +49,351 @@ export function stamp() {
 }
 let shown = -1;
 
-// decode() can hang while the window is hidden (it is during install), so never wait on it alone.
-async function image(src) {
-  const im = new Image();
-  im.draggable = false;
-  await new Promise((ok, bad) => { im.onload = ok; im.onerror = () => bad(new Error("missing " + src)); im.src = src; });
-  await Promise.race([im.decode().catch(() => {}), new Promise((r) => setTimeout(r, 400))]);
-  return im;
+const COVER_PALETTE = {
+  black: { cover: "#1d1f24", edge: "#111216", spine: "#0f1013", hi: "#2f333b", band: "#111215", bandHi: "#282b32" },
+  navy:  { cover: "#18284e", edge: "#101b36", spine: "#0d162d", hi: "#273c6e", band: "#101a33", bandHi: "#253762" },
+  red:   { cover: "#8a211c", edge: "#611512", spine: "#52110e", hi: "#ab332d", band: "#5a1310", bandHi: "#7d211d" },
+  green: { cover: "#1b4933", edge: "#113122", spine: "#0d271b", hi: "#2a6347", band: "#102c1e", bandHi: "#214b37" },
+  tan:   { cover: "#a46f3b", edge: "#7b5128", spine: "#694421", hi: "#c08952", band: "#6e4722", bandHi: "#946435" },
+};
+
+function roundRectPath(g, x, y, w, h, r) {
+  const [tl, tr, br, bl] = Array.isArray(r) ? r : [r, r, r, r];
+  g.beginPath();
+  g.moveTo(x + tl, y);
+  g.lineTo(x + w - tr, y);
+  g.quadraticCurveTo(x + w, y, x + w, y + tr);
+  g.lineTo(x + w, y + h - br);
+  g.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+  g.lineTo(x + bl, y + h);
+  g.quadraticCurveTo(x, y + h, x, y + h - bl);
+  g.lineTo(x, y + tl);
+  g.quadraticCurveTo(x, y, x + tl, y);
+  g.closePath();
 }
 
-export async function loadArt(color) {
-  const base = `art/out/${color}`;
-  const jobs = [fetch(`${base}.json`).then((r) => r.json()), image(`${base}-open.webp`), image(`${base}-cover.webp`)];
-  jobs.push(image(`${base}-open-plain.webp`));
-  for (let i = 0; i < FRAMES; i++) jobs.push(image(`${base}-lift-${String(i).padStart(2, "0")}.webp`));
-  const [meta, , , , ...frames] = await Promise.all(jobs);      // everything decoded before anything is swapped
+function drawCoverSurface(g, x, y, w, h, pal, { withBand = true, withRibbon = true, thickness = 0 } = {}) {
+  const rad = [w * 0.018, w * 0.075, w * 0.075, w * 0.018];
+
+  // Page block edge when tilted on the desk
+  if (thickness > 0) {
+    roundRectPath(g, x + thickness * 0.55, y + thickness, w, h, rad);
+    g.fillStyle = "#e3d6b8";
+    g.fill();
+    g.strokeStyle = "rgba(84, 65, 42, 0.25)";
+    g.lineWidth = 1;
+    g.stroke();
+
+    // Subtle page edge lines
+    g.save();
+    g.beginPath();
+    roundRectPath(g, x + thickness * 0.55, y + thickness, w, h, rad);
+    g.clip();
+    g.strokeStyle = "rgba(120, 96, 66, 0.14)";
+    for (let i = 2; i < thickness; i += 2.5) {
+      g.beginPath();
+      g.moveTo(x + w * 0.02, y + h + i - 1);
+      g.lineTo(x + w + thickness, y + h + i - 1);
+      g.stroke();
+    }
+    g.restore();
+
+    // Bottom back board rim
+    roundRectPath(g, x + thickness * 0.45, y + thickness + 1.5, w, h, rad);
+    g.fillStyle = pal.edge;
+    g.fill();
+    // Re-draw crisp page block sandwich
+    roundRectPath(g, x + thickness * 0.28, y + thickness * 0.52, w * 0.992, h * 0.992, rad);
+    g.fillStyle = "#eadfc5";
+    g.fill();
+  }
+
+  // Crimson bookmark ribbon tail peeking from bottom edge
+  if (withRibbon) {
+    const rx = x + w * 0.34;
+    const ry = y + h - 4;
+    const rw = Math.max(8, w * 0.068);
+    const rh = h * 0.135;
+    g.save();
+    g.shadowColor = "rgba(10, 12, 18, 0.36)";
+    g.shadowBlur = 6;
+    g.shadowOffsetY = 3;
+    g.beginPath();
+    g.moveTo(rx, ry);
+    g.lineTo(rx + rw, ry);
+    g.lineTo(rx + rw, ry + rh);
+    g.lineTo(rx + rw * 0.5, ry + rh - rw * 0.42);
+    g.lineTo(rx, ry + rh);
+    g.closePath();
+    const rg = g.createLinearGradient(rx, ry, rx + rw, ry);
+    rg.addColorStop(0, "#7c1c17");
+    rg.addColorStop(0.5, "#ad2b24");
+    rg.addColorStop(1, "#741914");
+    g.fillStyle = rg;
+    g.fill();
+    g.restore();
+  }
+
+  // Hardcover body
+  roundRectPath(g, x, y, w, h, rad);
+  const bg = g.createLinearGradient(x, y, x + w, y + h);
+  bg.addColorStop(0, pal.hi);
+  bg.addColorStop(0.32, pal.cover);
+  bg.addColorStop(1, pal.edge);
+  g.fillStyle = bg;
+  g.fill();
+
+  // Subtle leather edge bevel
+  g.save();
+  roundRectPath(g, x, y, w, h, rad);
+  g.clip();
+
+  // Soft vertical spine crease
+  const sg = g.createLinearGradient(x, 0, x + w * 0.11, 0);
+  sg.addColorStop(0, "rgba(0,0,0,0.42)");
+  sg.addColorStop(0.55, "rgba(0,0,0,0.16)");
+  sg.addColorStop(0.7, "rgba(255,255,255,0.08)");
+  sg.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = sg;
+  g.fillRect(x, y, w * 0.11, h);
+
+  // Subtle top-left sheen
+  const sheen = g.createRadialGradient(x + w * 0.25, y + h * 0.16, 4, x + w * 0.25, y + h * 0.16, w * 0.9);
+  sheen.addColorStop(0, "rgba(255,255,255,0.08)");
+  sheen.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = sheen;
+  g.fillRect(x, y, w, h);
+
+  // Fine elastic band near right edge
+  if (withBand) {
+    const bx = x + w * 0.84;
+    const bw = Math.max(7, w * 0.044);
+    const bandG = g.createLinearGradient(bx, 0, bx + bw, 0);
+    bandG.addColorStop(0, "rgba(0,0,0,0.5)");
+    bandG.addColorStop(0.25, pal.bandHi);
+    bandG.addColorStop(0.75, pal.band);
+    bandG.addColorStop(1, "rgba(0,0,0,0.55)");
+    g.fillStyle = bandG;
+    g.fillRect(bx, y, bw, h);
+    g.fillStyle = "rgba(0,0,0,0.28)";
+    g.fillRect(bx - 2, y, 2, h);
+    g.fillRect(bx + bw, y, 2, h);
+  }
+  g.restore();
+
+  roundRectPath(g, x + 0.5, y + 0.5, w - 1, h - 1, rad);
+  g.strokeStyle = "rgba(255,255,255,0.09)";
+  g.lineWidth = 1;
+  g.stroke();
+}
+
+function drawOpenSpread(pal, { withRibbon = true } = {}) {
+  const W = 900, H = 600;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d");
+
+  const bx = 0.13 * W, by = 0.08 * H, bw = 0.74 * W, bh = 0.84 * H;
+  const lx = 0.148 * W, py = 0.102 * H, pw = 0.352 * W, ph = 0.796 * H;
+  const gx = 0.5 * W;
+
+  // Soft desk shadow under open book
+  g.save();
+  g.shadowColor = "rgba(10, 12, 18, 0.48)";
+  g.shadowBlur = 32;
+  g.shadowOffsetY = 14;
+  roundRectPath(g, bx, by, bw, bh, 22);
+  g.fillStyle = pal.cover;
+  g.fill();
+  g.restore();
+
+  // Outer cover rim
+  roundRectPath(g, bx, by, bw, bh, 22);
+  const cg = g.createLinearGradient(bx, by, bx + bw, by + bh);
+  cg.addColorStop(0, pal.hi);
+  cg.addColorStop(0.5, pal.cover);
+  cg.addColorStop(1, pal.edge);
+  g.fillStyle = cg;
+  g.fill();
+
+  // Thick page stack under left/right pages
+  roundRectPath(g, lx - 5, py - 2, pw * 2 + 10, ph + 7, 14);
+  g.fillStyle = "#dfd2b4";
+  g.fill();
+
+  // Left cream page
+  roundRectPath(g, lx, py, pw, ph, [14, 2, 2, 14]);
+  const lg = g.createLinearGradient(lx, 0, gx, 0);
+  lg.addColorStop(0, "#f2e9d3");
+  lg.addColorStop(0.12, "#faf4e5");
+  lg.addColorStop(0.84, "#f7f0de");
+  lg.addColorStop(0.95, "#e6d8b9");
+  lg.addColorStop(1, "#cdbda0");
+  g.fillStyle = lg;
+  g.fill();
+
+  // Right cream page
+  roundRectPath(g, gx, py, pw, ph, [2, 14, 14, 2]);
+  const rg = g.createLinearGradient(gx, 0, gx + pw, 0);
+  rg.addColorStop(0, "#cdbda0");
+  rg.addColorStop(0.05, "#e6d8b9");
+  rg.addColorStop(0.16, "#f7f0de");
+  rg.addColorStop(0.88, "#faf4e5");
+  rg.addColorStop(1, "#f0e6ce");
+  g.fillStyle = rg;
+  g.fill();
+
+  // Fine center gutter line
+  g.strokeStyle = "rgba(80, 62, 40, 0.34)";
+  g.lineWidth = 1.5;
+  g.beginPath();
+  g.moveTo(gx, py);
+  g.lineTo(gx, py + ph);
+  g.stroke();
+
+  if (withRibbon) {
+    const rw = 12;
+    const rx = gx - rw / 2;
+    const rTop = py - 2;
+    const rBot = by + bh + 44;
+    g.save();
+    g.shadowColor = "rgba(25, 16, 10, 0.34)";
+    g.shadowBlur = 5;
+    g.shadowOffsetY = 2;
+    g.beginPath();
+    g.moveTo(rx, rTop);
+    g.lineTo(rx + rw, rTop);
+    g.lineTo(rx + rw, rBot);
+    g.lineTo(rx + rw * 0.5, rBot - 9);
+    g.lineTo(rx, rBot);
+    g.closePath();
+    const rib = g.createLinearGradient(rx, 0, rx + rw, 0);
+    rib.addColorStop(0, "#7a1b16");
+    rib.addColorStop(0.5, "#b32a22");
+    rib.addColorStop(1, "#721813");
+    g.fillStyle = rib;
+    g.fill();
+    g.restore();
+  }
+
+  return c.toDataURL("image/png");
+}
+
+function drawFlatCover(pal) {
+  const W = 900, H = 600;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d");
+  const cx = 0.493 * W, cy = 0.08 * H, cw = 0.377 * W, ch = 0.84 * H;
+  g.save();
+  g.shadowColor = "rgba(8, 10, 16, 0.44)";
+  g.shadowBlur = 24;
+  g.shadowOffsetX = 6;
+  g.shadowOffsetY = 12;
+  drawCoverSurface(g, cx, cy, cw, ch, pal, { withBand: true, withRibbon: true, thickness: 0 });
+  g.restore();
+  return c.toDataURL("image/png");
+}
+
+function buildLiftFrame(pal, u) {
+  const S = 500;
+  const c = document.createElement("canvas");
+  c.width = S; c.height = S;
+  const g = c.getContext("2d");
+
+  const eased = easeInOutCubic(u);
+  const angle = lerp(-0.13, 0, eased);
+  const scaleX = lerp(0.95, 1, eased);
+  const scaleY = lerp(0.91, 1, eased);
+  const thickness = lerp(12, 0, eased);
+  const cx = 0.5 * S;
+  const cy = lerp(0.49, 0.49, eased) * S;
+
+  const ch = 0.78 * S;
+  const cw = ch * ((0.377 * 900) / (0.84 * 600)); // exact aspect match with flat cover
+
+  g.save();
+  g.translate(cx, cy);
+  g.rotate(angle);
+  g.scale(scaleX, scaleY);
+  g.shadowColor = `rgba(6, 8, 14, ${lerp(0.42, 0.24, eased).toFixed(2)})`;
+  g.shadowBlur = lerp(24, 16, eased);
+  g.shadowOffsetX = lerp(10, 4, eased);
+  g.shadowOffsetY = lerp(18, 10, eased);
+  drawCoverSurface(g, -cw / 2, -ch / 2, cw, ch, pal, { withBand: true, withRibbon: true, thickness });
+  g.restore();
+
+  // Exact matching normalized stamp quad for the cover title
+  const halfSw = cw * 0.34;
+  const topSy = -ch * 0.19;
+  const botSy = -ch * 0.08;
+  const corners = [
+    [-halfSw, topSy],
+    [halfSw, topSy],
+    [halfSw, botSy],
+    [-halfSw, botSy],
+  ];
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const stampQuad = corners.map(([px, py]) => {
+    const sx = px * scaleX, sy = py * scaleY;
+    return [
+      (cx + sx * cos - sy * sin) / S,
+      (cy + sx * sin + sy * cos) / S,
+    ];
+  });
+
+  return {
+    src: c.toDataURL("image/png"),
+    meta: {
+      unit: (0.84 / 1.5) / 0.78,
+      cx: 0.5,
+      cy: 0.49,
+      stamp: stampQuad,
+    },
+  };
+}
+
+async function buildProceduralArt(color) {
+  const pal = COVER_PALETTE[color] || COVER_PALETTE.black;
+  const openUrl = drawOpenSpread(pal, { withRibbon: true });
+  const plainUrl = drawOpenSpread(pal, { withRibbon: false });
+  const coverUrl = drawFlatCover(pal);
+  const liftBuilt = Array.from({ length: FRAMES }, (_, i) => buildLiftFrame(pal, i / (FRAMES - 1)));
+  const frames = await Promise.all(liftBuilt.map((item) => image(item.src)));
+
+  const meta = {
+    open: {
+      book: { x: 0.13, y: 0.08, w: 0.74, h: 0.84 },
+      leftPage: { x: 0.148, y: 0.102, w: 0.352, h: 0.796 },
+      rightPage: { x: 0.5, y: 0.102, w: 0.352, h: 0.796 },
+    },
+    cover: {
+      closed: { x: 0.493, y: 0.08, w: 0.377, h: 0.84 },
+      cx: 0.493 + 0.377 / 2,
+      cy: 0.5,
+      stamp: [
+        [0.553, 0.34],
+        [0.81, 0.34],
+        [0.81, 0.41],
+        [0.553, 0.41],
+      ],
+    },
+    lift: liftBuilt.map((item) => item.meta),
+  };
+
+  return { meta, openUrl, coverUrl, plainUrl, frames };
+}
+
+function applyLoadedArt(color, { meta, openUrl, coverUrl, plainUrl, frames }) {
   book.meta = meta; book.color = color; book.frames = frames;
   el.lift.replaceChildren(...frames, el.stamp);
   el.stamp.className = el.stampFlat.className = "stamp " + color;
   stamp();
   shown = -1;
-  const abs = (f) => `url("${new URL(f, document.baseURI).href}")`;
-  el.desk.style.setProperty("--open", abs(`${base}-open.webp`));
-  el.desk.style.setProperty("--cover", abs(`${base}-cover.webp`));
-  el.desk.style.setProperty("--plain", abs(`${base}-open-plain.webp`));
+  const cssUrl = (f) => (f.startsWith("data:") ? `url("${f}")` : `url("${new URL(f, document.baseURI).href}")`);
+  el.desk.style.setProperty("--open", cssUrl(openUrl));
+  el.desk.style.setProperty("--cover", cssUrl(coverUrl));
+  el.desk.style.setProperty("--plain", cssUrl(plainUrl));
   const O = meta.open, C = meta.cover, pc = (v) => (v * 100).toFixed(3) + "%";
   el.desk.style.setProperty("--gx", pc(O.leftPage.x + O.leftPage.w));
   el.desk.style.setProperty("--gx-r", pc(1 - (O.leftPage.x + O.leftPage.w)));
@@ -88,6 +409,39 @@ export async function loadArt(color) {
   g.drawImage(frames[0], 0, 0, 125, 125);
   book.alpha = g.getImageData(0, 0, 125, 125).data;
   draw();
+}
+
+// decode() can hang while the window is hidden (it is during install), so never wait on it alone.
+async function image(src) {
+  const im = new Image();
+  im.draggable = false;
+  await new Promise((ok, bad) => { im.onload = ok; im.onerror = () => bad(new Error("missing " + src)); im.src = src; });
+  await Promise.race([im.decode().catch(() => {}), new Promise((r) => setTimeout(r, 400))]);
+  return im;
+}
+
+export async function loadArt(color) {
+  const base = `art/out/${color}`;
+  try {
+    const metaRes = await fetch(`${base}.json`, { cache: "no-store" });
+    if (!metaRes.ok || !(metaRes.headers.get("content-type") || "").includes("json")) {
+      throw new Error("missing " + `${base}.json`);
+    }
+    const meta = await metaRes.json();
+    const jobs = [image(`${base}-open.webp`), image(`${base}-cover.webp`), image(`${base}-open-plain.webp`)];
+    for (let i = 0; i < FRAMES; i++) jobs.push(image(`${base}-lift-${String(i).padStart(2, "0")}.webp`));
+    const [, , , ...frames] = await Promise.all(jobs);      // everything decoded before anything is swapped
+    applyLoadedArt(color, {
+      meta,
+      openUrl: `${base}-open.webp`,
+      coverUrl: `${base}-cover.webp`,
+      plainUrl: `${base}-open-plain.webp`,
+      frames,
+    });
+  } catch {
+    const fallback = await buildProceduralArt(color);
+    applyLoadedArt(color, fallback);
+  }
 }
 
 // Everything that depends on the stage size.
