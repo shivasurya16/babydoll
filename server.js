@@ -1,6 +1,7 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { legacyAuthGone, unauthorizedDiary } from "./lib/auth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -23,6 +24,9 @@ function setNoStore(res) {
 
 // All authentication and diary data encryption are strictly local to the user's browser.
 // This server never accepts, checks, stores, or synchronizes passwords or diary entries.
+app.all("/api/auth/verify", legacyAuthGone);
+app.all("/api/auth/setup", legacyAuthGone);
+app.all("/api/diary", unauthorizedDiary);
 app.use("/api", (_req, res) => {
   setNoStore(res);
   return res.status(404).json({ ok: false, error: "Not found" });

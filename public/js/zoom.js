@@ -191,6 +191,7 @@ async function shut(save) {
 
   z.closing = true;
   prefs.set("draft", null);
+  const clearPrivateDraft = api.isUnlocked?.() === false ? null : api.clearDraft?.();
 
   let saving = null;
   let when = null;
@@ -226,6 +227,7 @@ async function shut(save) {
   Z = null;
   ui.modal--;
   await saving;
+  await clearPrivateDraft;
   if (when) await api.redate(z.win, when);
 }
 
@@ -247,12 +249,18 @@ async function tear() {
   Z = null;
   ui.modal--;
   await api.remove(z.win);
+  if (api.isUnlocked?.() !== false) await api.clearDraft?.();
 }
 
 function saveDraft() {
   if (!Z) return;
   if (api.isProtected?.()) {
     prefs.set("draft", null);
+    if (api.isUnlocked?.() !== false) {
+      api.saveDraft?.({ id: Z.win.id, title: titleInput.value, text: field.value })?.catch((error) =>
+        api.say(`could not save the private draft: ${error.message || error}`)
+      );
+    }
     return;
   }
   prefs.set("draft", { id: Z.win.id, title: titleInput.value, text: field.value });

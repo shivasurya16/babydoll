@@ -3,7 +3,7 @@
 //   browser - IndexedDB in this viewer's browser
 // An entry: { id, createdAt, date, day, time, kind, title, text, images: [{ id, name, width, height }], image, width, height }
 // Existing single-image / text-only entries in IndexedDB v1 are preserved and normalized on read.
-import { trackerAuth, openTrackerDb, WINS_STORE } from "./tracker-auth.js";
+import { trackerAuth } from "./auth.js";
 
 const ROOT = "~/Documents/Little Wins Artifact";
 const TZ = "Asia/Kolkata";
@@ -223,7 +223,7 @@ export function fileStorage(desktop) {
     async remove(w) {                                 // to the Trash, never deleted for good
       const at = where.get(w.id);
       for (const im of w.images || []) {
-        await shell.trashItem(`${at.dir}/${im.name}`).catch(() => {});
+        await shell.trashItem(`${at.dir}/${im.name}`);
         const u = urls.get(im.id); if (u) URL.revokeObjectURL(u);
         urls.delete(im.id);
       }
@@ -258,26 +258,6 @@ export function fileStorage(desktop) {
 // ---------------------------------------------------------------- this browser
 export function browserStorage() {
   const urls = new Map(), blobs = new Map();          // imageId -> blob: URL, imageId -> Blob
-  let memory = null;                                  // used only if IndexedDB is refused
-
-  let dbp = null;
-  const tx = async (mode, fn) => {
-    if (memory) return fn(null)?.result;
-    try {
-      dbp ||= openTrackerDb();
-      const db = await dbp;
-      return await new Promise((ok, bad) => {
-        const t = db.transaction(WINS_STORE, mode), req = fn(t.objectStore(WINS_STORE));
-        t.oncomplete = () => ok(req?.result);
-        t.onerror = () => bad(t.error);
-        t.onabort = () => bad(t.error);
-      });
-    } catch {
-      memory = new Map();
-      self.dispatchEvent(new CustomEvent("lwa-storage-lost"));
-      return fn(null)?.result;
-    }
-  };
 
   function cacheRowBlobs(row, w) {
     if (Array.isArray(row.imageBlobs) && row.imageBlobs.length) {
@@ -305,63 +285,11 @@ export function browserStorage() {
     };
   }
 
-  async function buildRow(w, explicitBlobs = null) {
+  function buildRow(w, explicitBlobs = null) {
     const imageBlobs = explicitBlobs || (w.images || [])
       .map((im) => ({ id: im.id, blob: blobs.get(im.id) || null }))
       .filter((x) => x.blob);
-
-    if (!trackerAuth.hasEncryptionKey()) {
-      return buildPlainRow(w, imageBlobs);
-    }
-
-    const payload = {
-      createdAt: w.createdAt,
-      date: w.date,
-      day: w.day,
-      time: w.time,
-      title: w.title || "",
-      text: w.text || "",
-      images: w.images || [],
-      kind: w.kind,
-      image: w.image || null,
-      ...(w.width ? { width: w.width } : {}),
-      ...(w.height ? { height: w.height } : {}),
-    };
-    const encPayload = await trackerAuth.encryptJson(w.id, payload);
-    const encBlobs = [];
-    for (const item of imageBlobs) {
-      const enc = await trackerAuth.encryptBlob(w.id, item.id, item.blob);
-      encBlobs.push({ id: item.id, ...enc });
-    }
-    return {
-      id: w.id,
-      enc: 2,
-      encPayload,
-      encBlobs,
-    };
-  }
-
-  async function decodeRow(r, { legacyKey = null } = {}) {
-    if ((r?.enc === 2 || r?.enc === 1) && r.encPayload) {
-      const useKey = r.enc === 1 ? legacyKey : null;
-      if (r.enc === 1 && !useKey) return null;
-      if (r.enc === 2 && !trackerAuth.hasEncryptionKey()) return null;
-      const payload = await trackerAuth.decryptJson(r.id, r.encPayload, { key: useKey });
-      const w = normalizeWin({ id: r.id, ...payload });
-      if (Array.isArray(r.encBlobs)) {
-        for (const item of r.encBlobs) {
-          if (item?.id && item?.iv && item?.ct) {
-            const b = await trackerAuth.decryptBlob(r.id, item.id, item, { key: useKey });
-            blobs.set(item.id, b);
-            if (!urls.has(item.id)) urls.set(item.id, URL.createObjectURL(b));
-          }
-        }
-      }
-      return w;
-    }
-    const w = normalizeWin(r);
-    cacheRowBlobs(r, w);
-    return w;
+    return buildPlainRow(w, imageBlobs);
   }
 
   function clearMemoryCache() {
@@ -376,80 +304,14 @@ export function browserStorage() {
     lockCache() {
       clearMemoryCache();
     },
-    // Re-encrypt any legacy enc:1 rows (decrypted with legacyDek) into enc:2 rows under the new Tracker DEK
-    async migrateFromLegacy(legacyDek) {
-      if (!legacyDek || !trackerAuth.hasEncryptionKey()) return 0;
-      const rows = (await tx("readonly", (s) => (s ? s.getAll() : { result: [...memory.values()] }))) || [];
-      let migrated = 0;
-      for (const r of rows) {
-        if (!r || r.enc !== 1 || !r.encPayload) continue;
-        const payload = await trackerAuth.decryptJson(r.id, r.encPayload, { key: legacyDek });
-        const w = normalizeWin({ id: r.id, ...payload });
-        const rowBlobs = [];
-        if (Array.isArray(r.encBlobs)) {
-          for (const item of r.encBlobs) {
-            if (item?.id && item?.iv && item?.ct) {
-              const b = await trackerAuth.decryptBlob(r.id, item.id, item, { key: legacyDek });
-              rowBlobs.push({ id: item.id, blob: b });
-            }
-          }
-        }
-        const reencryptedRow = await buildRow(w, rowBlobs);
-        await tx("readwrite", (s) => (s ? s.put(reencryptedRow) : memory.set(w.id, reencryptedRow)));
-        migrated++;
-      }
-      return migrated;
-    },
-    async migrateEncryptAll() {
-      if (!trackerAuth.hasEncryptionKey()) return 0;
-      const rows = (await tx("readonly", (s) => (s ? s.getAll() : { result: [...memory.values()] }))) || [];
-      let migrated = 0;
-      for (const r of rows) {
-        if (!r || r.enc === 2 || r.enc === 1) continue;
-        const w = normalizeWin(r);
-        const rowBlobs = [];
-        if (Array.isArray(r.imageBlobs) && r.imageBlobs.length) {
-          for (const item of r.imageBlobs) {
-            if (item?.id && item?.blob) rowBlobs.push({ id: item.id, blob: item.blob });
-          }
-        } else if (r.blob && w.images[0]) {
-          rowBlobs.push({ id: w.images[0].id, blob: r.blob });
-        }
-        const encryptedRow = await buildRow(w, rowBlobs);
-        await tx("readwrite", (s) => (s ? s.put(encryptedRow) : memory.set(w.id, encryptedRow)));
-        migrated++;
-      }
-      return migrated;
-    },
-    async migrateDecryptAll() {
-      if (!trackerAuth.hasEncryptionKey()) return 0;
-      const rows = (await tx("readonly", (s) => (s ? s.getAll() : { result: [...memory.values()] }))) || [];
-      let migrated = 0;
-      for (const r of rows) {
-        if (!r || r.enc !== 2 || !r.encPayload) continue;
-        const payload = await trackerAuth.decryptJson(r.id, r.encPayload);
-        const w = normalizeWin({ id: r.id, ...payload });
-        const rowBlobs = [];
-        if (Array.isArray(r.encBlobs)) {
-          for (const item of r.encBlobs) {
-            if (item?.id && item?.iv && item?.ct) {
-              const b = await trackerAuth.decryptBlob(r.id, item.id, item);
-              rowBlobs.push({ id: item.id, blob: b });
-            }
-          }
-        }
-        const plainRow = buildPlainRow(w, rowBlobs);
-        await tx("readwrite", (s) => (s ? s.put(plainRow) : memory.set(w.id, plainRow)));
-        migrated++;
-      }
-      return migrated;
-    },
     async list() {
-      const rows = (await tx("readonly", (s) => (s ? s.getAll() : { result: [...memory.values()] }))) || [];
+      const rows = await trackerAuth.getAllStoredRecords();
       const out = [];
       for (const r of rows) {
-        const w = await decodeRow(r);
-        if (w) out.push(w);
+        if (r.record_id === "diary_state") continue;
+        const w = normalizeWin(r.payload);
+        cacheRowBlobs(r.payload, w);
+        out.push(w);
       }
       return out.sort(byDate);
     },
@@ -464,8 +326,21 @@ export function browserStorage() {
         urls.set(imgId, URL.createObjectURL(size.png));
       }
       syncDerived(w);
-      const row = await buildRow(w);
-      await tx("readwrite", (s) => (s ? s.put(row) : memory.set(w.id, row)));
+      const row = buildRow(w);
+      await trackerAuth.storePlainRecord(w.id, row);
+      return w;
+    },
+    async importRecord(win, imageFiles = []) {
+      const w = normalizeWin(win);
+      const rowBlobs = (w.images || []).map((image, index) => {
+        const blob = imageFiles[index] || null;
+        if (blob) {
+          blobs.set(image.id, blob);
+          if (!urls.has(image.id)) urls.set(image.id, URL.createObjectURL(blob));
+        }
+        return { id: image.id, blob };
+      }).filter((item) => item.blob);
+      await trackerAuth.importPlainRecord(w.id, buildPlainRow(w, rowBlobs));
       return w;
     },
     async update(w, patch = {}) {
@@ -497,12 +372,12 @@ export function browserStorage() {
         }
       }
       syncDerived(w);
-      const row = await buildRow(w);
-      await tx("readwrite", (s) => (s ? s.put(row) : memory.set(w.id, row)));
+      const row = buildRow(w);
+      await trackerAuth.storePlainRecord(w.id, row);
       return w;
     },
     async remove(w) {
-      await tx("readwrite", (s) => (s ? s.delete(w.id) : memory.delete(w.id)));
+      await trackerAuth.deleteRecord(w.id);
       for (const im of w.images || []) {
         const u = urls.get(im.id); if (u) URL.revokeObjectURL(u);
         urls.delete(im.id);

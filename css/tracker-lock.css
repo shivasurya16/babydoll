@@ -1,4 +1,4 @@
-/* Fresh Tracker device-local 4–8 digit PIN lock screen matching the parchment design language */
+/* Tracker device-local four-digit PIN lock screen matching the parchment design language */
 
 body.tl-locked #slotL,
 body.tl-locked #slotR,
@@ -201,7 +201,7 @@ body.tl-locked #tailHit {
   color: var(--tl-ink-soft);
 }
 
-/* 8 circular PIN slots (4 minimum required, 4 optional) */
+/* Four circular PIN slots */
 .tl-dots {
   display: flex;
   align-items: center;
@@ -385,7 +385,7 @@ body.tl-locked #tailHit {
   height: 18px;
 }
 
-/* Primary action button for variable-length 4–8 digit PIN submission */
+/* Primary action button for PIN submission */
 .tl-submit {
   display: block;
   width: 100%;

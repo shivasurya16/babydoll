@@ -132,11 +132,11 @@ async function build() {
   if (api.folder()) { const b = make("button", "lopt", "open folder"); b.onclick = () => api.folder()(); keep.push(b); }
   const security = [];
   if (api.isProtected?.()) {
-    if (api.changePassword) { const b = make("button", "lopt", "change PIN\u2026"); b.onclick = () => { closeLook(); api.changePassword(); }; security.push(b); }
-    if (api.removePassword) { const b = make("button", "lopt", "remove PIN\u2026"); b.onclick = () => { closeLook(); api.removePassword(); }; security.push(b); }
-    if (api.lock) { const b = make("button", "lopt", "lock diary"); b.title = "Ctrl+Shift+L"; b.onclick = () => api.lock(); security.push(b); }
-  } else if (api.setPassword) {
-    const b = make("button", "lopt", "set PIN\u2026"); b.onclick = () => { closeLook(); api.setPassword(); }; security.push(b);
+    if (api.changePin) { const b = make("button", "lopt", "change PIN\u2026"); b.onclick = () => { closeLook(); api.changePin(); }; security.push(b); }
+    if (api.removePin) { const b = make("button", "lopt", "remove PIN\u2026"); b.onclick = () => { closeLook(); api.removePin(); }; security.push(b); }
+    if (api.lock) { const b = make("button", "lopt", "lock tracker"); b.title = "Ctrl+Shift+L"; b.onclick = () => api.lock(); security.push(b); }
+  } else if (api.setPin) {
+    const b = make("button", "lopt", "set PIN\u2026"); b.onclick = () => { closeLook(); api.setPin(); }; security.push(b);
   }
   const desk = (await api.desk()).map((x) => { const b = make("button", "lopt", x.label); b.classList.toggle("on", x.on);
     b.onclick = async () => { if (!b.classList.contains("on")) b.classList.toggle("on", await x.ask()); }; return b; });

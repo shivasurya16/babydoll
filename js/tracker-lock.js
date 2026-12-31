@@ -1,12 +1,14 @@
-// Fresh Tracker lock screen & 4–8 digit numeric PIN authentication interface.
+// Tracker lock screen with device-local four-digit PIN authentication.
 // Preserves the app's parchment notebook design language and strict book open/close sequencing:
 //   Open: CLOSED -> OPENING -> PIN SCREEN -> AUTHENTICATED
 //   Lock: AUTHENTICATED -> CLOSING -> CLOSED
 // Zero backend calls, zero plaintext PIN storage, zero innerHTML.
 
 import { ui } from "./util.js";
-import { trackerAuth, MIN_PIN_LEN, MAX_PIN_LEN } from "./tracker-auth.js";
+import { trackerAuth } from "./auth.js";
 
+const MIN_PIN_LEN = 4;
+const MAX_PIN_LEN = 4;
 const AUTO_LOCK_MS = 30 * 60 * 1000;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -89,9 +91,8 @@ let keyListenerBound = false;
 let callbacks = {
   onUnlock: null,
   onLock: null,
-  migrateEncryptAll: null,
-  migrateDecryptAll: null,
-  migrateFromLegacy: null,
+  beforeLock: null,
+  prepareSecurityStorage: null,
   clearMemoryCache: null,
   onProtectionStateChange: null,
 };
@@ -369,7 +370,7 @@ function updateView() {
     headingEl.textContent = "CREATE YOUR TRACKER PIN";
     if (step === "choose") {
       promptEl.textContent = `Choose a new ${MIN_PIN_LEN}\u2013${MAX_PIN_LEN} digit numeric PIN`;
-      footEl.textContent = "Protected locally with a device-bound key and AES-256-GCM encryption. Never sent to any server.";
+      footEl.textContent = "Protected locally with AES-256-GCM encryption. Never sent to any server.";
     } else {
       promptEl.textContent = "Confirm your new PIN";
       footEl.textContent = "Enter the exact same numeric PIN again to finish setup.";
@@ -381,7 +382,7 @@ function updateView() {
     headingEl.textContent = "CHANGE TRACKER PIN";
     if (step === "current") {
       promptEl.textContent = "Enter your current PIN";
-      footEl.textContent = "Verified locally before re-wrapping your encryption key.";
+      footEl.textContent = "Your Tracker records are safely re-encrypted with a fresh data key.";
     } else if (step === "new") {
       promptEl.textContent = `Choose a new ${MIN_PIN_LEN}\u2013${MAX_PIN_LEN} digit PIN`;
       footEl.textContent = "Your encrypted Tracker records stay completely intact.";
@@ -425,7 +426,7 @@ function updateView() {
     promptEl.textContent = state === "SESSION_EXPIRED"
       ? "Session paused \u00b7 enter your PIN"
       : `Enter your ${MIN_PIN_LEN}\u2013${MAX_PIN_LEN} digit PIN`;
-    footEl.textContent = "Verified locally with device-bound protection \u00b7 independent of any Diary PIN or server";
+    footEl.textContent = "Verified locally \u00b7 no PIN is sent to any server";
   }
 
   updateDots();
@@ -455,7 +456,7 @@ function renderRemoveConfirm() {
     setState("VERIFYING");
     setMessage("Decrypting records safely\u2026", "calm");
     try {
-      const res = await trackerAuth.removePin(pin, callbacks.migrateDecryptAll);
+      const res = await trackerAuth.removePin(pin);
       if (!res.ok) {
         setState("ERROR");
         setMessage(res.error || "Could not remove PIN.", "error");
@@ -469,9 +470,9 @@ function renderRemoveConfirm() {
       setMessage("PIN removed. Your Tracker records are preserved.", "ok");
       await new Promise((r) => setTimeout(r, 600));
       await closeSettingsModal();
-    } catch {
+    } catch (error) {
       setState("ERROR");
-      setMessage("Could not finish decrypting records. PIN was kept active.", "error");
+      setMessage(`Could not finish removing the PIN: ${error.message || error}. PIN protection remains active.`, "error");
       removeBtn.disabled = false;
     } finally {
       busy = false;
@@ -496,7 +497,7 @@ function renderUnrecoverableNotice(count) {
   confirmWrapEl.replaceChildren();
   const box = document.createElement("div");
   box.className = "tl-confirm-box";
-  box.textContent = `Found ${count} previously encrypted record${count === 1 ? "" : "s"}, but the older encryption key record is no longer present in this browser profile. Without that key, those encrypted records cannot be decrypted. They have been preserved untouched rather than deleted.`;
+  box.textContent = `Found ${count} previously encrypted record${count === 1 ? "" : "s"}, but no compatible key is available in this browser profile. Without that key, those encrypted records cannot be decrypted. They have been preserved untouched rather than deleted.`;
   confirmWrapEl.append(box);
   updateView();
 }
@@ -610,6 +611,7 @@ function pushDigit(d) {
   }
   digits += d;
   updateView();
+  if (digits.length === MAX_PIN_LEN && !isLegacyPinStep()) handleSubmit();
 }
 
 function popDigit() {
@@ -646,6 +648,7 @@ function handleSubmit() {
 }
 
 async function submitPin(pin) {
+  try {
   if (mode === "setup") {
     if (step === "choose") {
       tempFirst = pin;
@@ -783,15 +786,19 @@ async function submitPin(pin) {
   }
 
   await runUnlockPin(pin);
+  } finally {
+    pin = "";
+  }
 }
 
 async function runSetupPin(pin) {
   busy = true;
   setState("VERIFYING");
-  setMessage("Creating device-bound key & securing Tracker\u2026", "calm");
+  setMessage("Creating a fresh encryption key and securing Tracker\u2026", "calm");
   updateView();
 
   try {
+    await callbacks.prepareSecurityStorage?.();
     const res = await trackerAuth.setupPin(pin);
     wipeTempSecrets();
     if (!res.ok) {
@@ -802,10 +809,10 @@ async function runSetupPin(pin) {
       return;
     }
 
-    await callbacks.migrateEncryptAll?.();
-    callbacks.onProtectionStateChange?.(true);
+    await callbacks.onProtectionStateChange?.(true);
     setState("UNLOCKED");
-    setMessage(fromSettings ? "Tracker PIN enabled & data encrypted." : "Tracker PIN created. Unlocking\u2026", "ok");
+    const cleanupNotice = res.cleanupWarning ? ` ${res.cleanupWarning}` : "";
+    setMessage(`${fromSettings ? "Tracker PIN enabled & data encrypted." : "Tracker PIN created. Unlocking\u2026"}${cleanupNotice}`, res.cleanupWarning ? "error" : "ok");
     resetAutoLockTimer();
     updateView();
 
@@ -822,13 +829,14 @@ async function runSetupPin(pin) {
         finishUnlockAccess();
       }
     }
-  } catch {
+  } catch (error) {
     wipeTempSecrets();
     setState("ERROR");
-    setMessage("Could not finish setting up your local PIN.", "error");
+    setMessage(`Could not finish setting up your local PIN: ${error.message || error}`, "error");
     triggerShake();
     step = "choose";
   } finally {
+    pin = "";
     busy = false;
     updateView();
   }
@@ -837,7 +845,7 @@ async function runSetupPin(pin) {
 async function runChangePin(currentPin, newPin) {
   busy = true;
   setState("VERIFYING");
-  setMessage("Re-wrapping encryption key\u2026", "calm");
+  setMessage("Re-encrypting Tracker records\u2026", "calm");
   updateView();
 
   try {
@@ -857,13 +865,15 @@ async function runChangePin(currentPin, newPin) {
     updateView();
     await new Promise((r) => setTimeout(r, 560));
     await closeSettingsModal();
-  } catch {
+  } catch (error) {
     wipeTempSecrets();
     setState("ERROR");
-    setMessage("Could not update PIN on this device.", "error");
+    setMessage(`Could not update PIN: ${error.message || error}`, "error");
     triggerShake();
     step = "current";
   } finally {
+    currentPin = "";
+    newPin = "";
     busy = false;
     updateView();
   }
@@ -876,7 +886,8 @@ async function runLegacyMigration(legacyPin, newPin) {
   updateView();
 
   try {
-    const res = await trackerAuth.verifyLegacyPinAndMigrate(legacyPin, newPin, callbacks.migrateFromLegacy);
+    await callbacks.prepareSecurityStorage?.();
+    const res = await trackerAuth.verifyLegacyPinAndMigrate(legacyPin, newPin);
     wipeTempSecrets();
     if (!res.ok) {
       setState("ERROR");
@@ -890,10 +901,9 @@ async function runLegacyMigration(legacyPin, newPin) {
       return;
     }
 
-    await callbacks.migrateEncryptAll?.();
-    callbacks.onProtectionStateChange?.(true);
+    await callbacks.onProtectionStateChange?.(true);
     setState("UNLOCKED");
-    setMessage("Security upgraded & records preserved.", "ok");
+    setMessage(res.cleanupWarning ? `Security upgraded & records preserved. ${res.cleanupWarning}` : "Security upgraded & records preserved.", res.cleanupWarning ? "error" : "ok");
     resetAutoLockTimer();
     updateView();
     await new Promise((r) => setTimeout(r, 520));
@@ -905,13 +915,15 @@ async function runLegacyMigration(legacyPin, newPin) {
     } finally {
       finishUnlockAccess();
     }
-  } catch {
+  } catch (error) {
     wipeTempSecrets();
     setState("ERROR");
-    setMessage("Migration stopped safely. Your previous records remain intact.", "error");
+    setMessage(`Migration stopped safely: ${error.message || error}. Previous records remain intact.`, "error");
     triggerShake();
     step = "legacy-pin";
   } finally {
+    legacyPin = "";
+    newPin = "";
     busy = false;
     updateView();
   }
@@ -953,11 +965,12 @@ async function runUnlockPin(pin) {
         ? ` (${res.remainingAttempts} left)` : "";
       setMessage((res.error || "Incorrect PIN. Please try again.") + extra, "error");
     }
-  } catch {
+  } catch (error) {
     setState("ERROR");
-    setMessage("Could not verify PIN on this device.", "error");
+    setMessage(`Could not verify the PIN: ${error.message || error}`, "error");
     triggerShake();
   } finally {
+    pin = "";
     busy = false;
     updateView();
   }
@@ -1036,9 +1049,8 @@ export const trackerLock = {
     callbacks = {
       onUnlock: cbs.onUnlock || null,
       onLock: cbs.onLock || null,
-      migrateEncryptAll: cbs.migrateEncryptAll || null,
-      migrateDecryptAll: cbs.migrateDecryptAll || null,
-      migrateFromLegacy: cbs.migrateFromLegacy || null,
+      beforeLock: cbs.beforeLock || null,
+      prepareSecurityStorage: cbs.prepareSecurityStorage || null,
       clearMemoryCache: cbs.clearMemoryCache || null,
       onProtectionStateChange: cbs.onProtectionStateChange || null,
     };
@@ -1063,6 +1075,14 @@ export const trackerLock = {
 
   isProtected() {
     return trackerAuth.isConfigured();
+  },
+
+  needsMigration() {
+    return trackerAuth.needsMigration();
+  },
+
+  isUnrecoverableLegacy() {
+    return trackerAuth.isUnrecoverableLegacy();
   },
 
   requireUnlock(opts = {}) {
@@ -1151,6 +1171,13 @@ export const trackerLock = {
       fromSettings = false;
 
       if (trackerAuth.isConfigured()) {
+        try {
+          await callbacks.beforeLock?.();
+        } catch (error) {
+          setState("UNLOCKED");
+          setMessage(`Could not secure the current draft; Tracker remains unlocked: ${error.message || error}`, "error");
+          return;
+        }
         trackerAuth.lock();
         callbacks.clearMemoryCache?.();
         setState(reason === "SESSION_EXPIRED" ? "SESSION_EXPIRED" : "LOCKED");

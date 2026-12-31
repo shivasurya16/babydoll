@@ -9,6 +9,8 @@ import { land } from "./add.js";
 import { initLook, closeLook, coverHex } from "./look.js";
 import { hello, helloAction, greeting } from "./hello.js";
 import { trackerLock } from "./tracker-lock.js";
+import { securityUI } from "./security-ui.js";
+import { trackerAuth } from "./auth.js";
 
 const bookEl = $("book"), hint = $("hint");
 const OPTIONS = { frame: false, transparent: true, hasShadow: false, dragHeight: 0,
@@ -21,6 +23,38 @@ const app = {
   store: browserStorage(),
   wins: [],
 };
+let pendingFileMigration = null;
+let pendingDiaryStateWrite = Promise.resolve();
+let diaryStateWriteError = null;
+
+function saveDiaryState(draft) {
+  const write = pendingDiaryStateWrite.then(() =>
+    trackerAuth.storePlainRecord("diary_state", { draft })
+  );
+  pendingDiaryStateWrite = write.then(() => {
+    diaryStateWriteError = null;
+  }, (error) => {
+    diaryStateWriteError = error;
+    say(`could not save the private draft: ${error.message || error}`, 0);
+  });
+  return write;
+}
+
+function clearDiaryState() {
+  const write = pendingDiaryStateWrite.then(() => trackerAuth.deleteRecord("diary_state"));
+  pendingDiaryStateWrite = write.then(() => {
+    diaryStateWriteError = null;
+  }, (error) => {
+    diaryStateWriteError = error;
+    say(`could not clear the private draft: ${error.message || error}`, 0);
+  });
+  return write;
+}
+
+async function flushDiaryState() {
+  await pendingDiaryStateWrite;
+  if (diaryStateWriteError) throw diaryStateWriteError;
+}
 
 // ---------------------------------------------------------------- the line under the shut book
 let hintTimer = 0;
@@ -478,6 +512,7 @@ async function loadWins() {
   whenIdle(() => setWins(app.wins, app.store));
 }
 async function useFiles() {
+  if (trackerLock.isProtected() || trackerLock.needsMigration() || trackerLock.isUnrecoverableLegacy()) return;
   const files = fileStorage(app.desktop);
   try {
     await files.list();                               // proves the folder can be read before switching
@@ -486,6 +521,37 @@ async function useFiles() {
     if (old.kind === "browser") await migrate(old, files).catch(() => {});
     await loadWins();
   } catch (err) { say("staying in this browser's storage: " + (err.message || err)); }
+}
+
+async function prepareSecurityStorage() {
+  const draft = prefs.get("draft", null);
+  if (draft) await trackerAuth.importPlainRecord("diary_state", { draft });
+  if (app.store.kind !== "files") return;
+  const previous = app.store;
+  const wins = await previous.list();
+  const browser = browserStorage();
+  const existingIds = new Set((await browser.list()).map((win) => String(win.id)));
+  for (const win of wins) {
+    if (existingIds.has(String(win.id))) continue;
+    const pictures = previous.blobs ? await previous.blobs(win) : [];
+    await browser.importRecord(win, pictures);
+    existingIds.add(String(win.id));
+  }
+  pendingFileMigration = { source: previous, wins };
+  app.store = browser;
+  app.wins = await browser.list();
+}
+
+async function finishFileMigrationAfterProtection() {
+  if (!pendingFileMigration) return;
+  const { source, wins } = pendingFileMigration;
+  let failures = 0;
+  for (const win of wins) {
+    try { await source.remove(win); }
+    catch { failures++; }
+  }
+  pendingFileMigration = null;
+  if (failures) say(`PIN protection is on, but ${failures} old file copy/copies remain in the previous file location.`, 0);
 }
 
 // ---------------------------------------------------------------- back up and restore
@@ -561,6 +627,9 @@ initZoom({
   urls: (w) => (app.store.urls ? app.store.urls(w) : Promise.resolve([])),
   save: (w, patch) => app.store.update(w, patch),
   isProtected: () => trackerLock.isProtected(),
+  saveDraft: (draft) => saveDiaryState(draft),
+  clearDraft: () => clearDiaryState(),
+  isUnlocked: () => trackerLock.isUnlocked(),
   async redate(w, createdAt) {                        // the win moves to its new day, and the book turns to it
     try { await app.store.update(w, { createdAt }); } catch (e) { return say("could not change that day: " + (e.message || e)); }
     app.wins.sort(byDate);
@@ -576,10 +645,10 @@ initZoom({
 initLook({
   backup, restore, pickPictures, writeWin,
   isProtected: () => trackerLock.isProtected(),
-  setPin: () => trackerLock.openSetupFromSettings(),
-  changePin: () => trackerLock.openChangePin(),
-  removePin: () => trackerLock.openRemovePin(),
-  lock: () => { closeLook(); trackerLock.lock("manual"); },
+  setPin: () => securityUI.setPin(),
+  changePin: () => securityUI.changePin(),
+  removePin: () => securityUI.removePin(),
+  lock: () => { closeLook(); securityUI.lock(); },
   count: () => app.wins.length,
   kept: () => (app.store.kind === "files" ? "they go to the Trash." : "this cannot be undone, so back up first if you want them."),
   async clearAll() {
@@ -780,11 +849,13 @@ async function openBookForUnlock() {
     repaginate();
     book.pan = panAim = pageFor(pages.spread);
     draw();
-    if (!trackerLock.isProtected()) {
-      const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
-      if (at >= 0) {
-        whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); });
-      }
+    const records = await trackerAuth.getAllStoredRecords();
+    const privateDraft = records.find((record) => record.record_id === "diary_state")?.payload?.draft;
+    const draft = trackerLock.isProtected() ? privateDraft : (privateDraft || prefs.get("draft", null));
+    if (trackerLock.isProtected()) prefs.set("draft", null);
+    const at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
+    if (at >= 0) {
+      whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); });
     }
   });
 }
@@ -796,26 +867,18 @@ trackerLock.init({
   async onLock() {
     await closeBookForLock();
   },
-  async migrateEncryptAll() {
-    if (app.store.migrateEncryptAll) {
-      await app.store.migrateEncryptAll();
-    }
+  async beforeLock() {
+    await flushDiaryState();
   },
-  async migrateDecryptAll() {
-    if (app.store.migrateDecryptAll) {
-      await app.store.migrateDecryptAll();
-    }
-  },
-  async migrateFromLegacy(legacyDek) {
-    if (app.store.migrateFromLegacy) {
-      await app.store.migrateFromLegacy(legacyDek);
-    }
+  async prepareSecurityStorage() {
+    await prepareSecurityStorage();
   },
   clearMemoryCache() {
     app.store.lockCache?.();
   },
-  onProtectionStateChange(enabled) {
+  async onProtectionStateChange(enabled) {
     if (enabled) prefs.set("draft", null);
+    if (enabled) await finishFileMigrationAfterProtection();
   },
 });
 

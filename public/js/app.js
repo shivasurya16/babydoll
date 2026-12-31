@@ -8,7 +8,9 @@ import { initZoom, openZoom } from "./zoom.js";
 import { land } from "./add.js";
 import { initLook, closeLook, coverHex } from "./look.js";
 import { hello, helloAction, greeting } from "./hello.js";
-import { pinAuth } from "./pin-auth.js";
+import { trackerLock } from "./tracker-lock.js";
+import { securityUI } from "./security-ui.js";
+import { trackerAuth } from "./auth.js";
 
 const bookEl = $("book"), hint = $("hint");
 const OPTIONS = { frame: false, transparent: true, hasShadow: false, dragHeight: 0,
@@ -21,6 +23,38 @@ const app = {
   store: browserStorage(),
   wins: [],
 };
+let pendingFileMigration = null;
+let pendingDiaryStateWrite = Promise.resolve();
+let diaryStateWriteError = null;
+
+function saveDiaryState(draft) {
+  const write = pendingDiaryStateWrite.then(() =>
+    trackerAuth.storePlainRecord("diary_state", { draft })
+  );
+  pendingDiaryStateWrite = write.then(() => {
+    diaryStateWriteError = null;
+  }, (error) => {
+    diaryStateWriteError = error;
+    say(`could not save the private draft: ${error.message || error}`, 0);
+  });
+  return write;
+}
+
+function clearDiaryState() {
+  const write = pendingDiaryStateWrite.then(() => trackerAuth.deleteRecord("diary_state"));
+  pendingDiaryStateWrite = write.then(() => {
+    diaryStateWriteError = null;
+  }, (error) => {
+    diaryStateWriteError = error;
+    say(`could not clear the private draft: ${error.message || error}`, 0);
+  });
+  return write;
+}
+
+async function flushDiaryState() {
+  await pendingDiaryStateWrite;
+  if (diaryStateWriteError) throw diaryStateWriteError;
+}
 
 // ---------------------------------------------------------------- the line under the shut book
 let hintTimer = 0;
@@ -157,8 +191,8 @@ function runBookSync(fn) {
 }
 
 async function openDiary() {
-  if (bookBusy || pinAuth.isTransitioning() || book.state !== "shut" || ui.modal) return;
-  const needsAuth = !pinAuth.isUnlocked();
+  if (bookBusy || trackerLock.isTransitioning() || book.state !== "shut" || ui.modal) return;
+  const needsAuth = !trackerLock.isUnlocked();
   if (needsAuth) {
     concealDiaryContent();
   }
@@ -168,23 +202,23 @@ async function openDiary() {
     const hovered = bookEl.classList.contains("hover");
     bookEl.classList.remove("hover");
     if (!(await open({ hovered }))) return;
-    if (needsAuth && !pinAuth.isUnlocked()) {
+    if (needsAuth && !trackerLock.isUnlocked()) {
       // Only reveal the PIN screen after the full opening animation finishes.
       return;
     }
     whenIdle(() => { repaginate(); book.pan = panAim = pageFor(pages.spread); draw(); });
   });
-  if (needsAuth && !pinAuth.isUnlocked() && book.state === "open") {
-    pinAuth.requireUnlock();
+  if (needsAuth && !trackerLock.isUnlocked() && book.state === "open") {
+    trackerLock.requireUnlock();
   }
 }
 
 async function closeDiary() {
-  if (bookBusy || pinAuth.isTransitioning() || book.state !== "open" || ui.modal) return;
-  await pinAuth.lock("manual");
+  if (bookBusy || trackerLock.isTransitioning() || book.state !== "open" || ui.modal) return;
+  await trackerLock.lock("manual");
 }
 
-addEventListener("keydown", (e) => { if (e.key === "Escape" && !ui.modal && !bookBusy && pinAuth.isUnlocked()) closeDiary(); });
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !ui.modal && !bookBusy && trackerLock.isUnlocked()) closeDiary(); });
 bookEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && book.state === "shut" && !bookBusy) { e.preventDefault(); openDiary(); } });
 // A click on the desk closes the book, but only a plain click that both starts and ends clear of it:
 // a page dragged past the edge, or a corner clicked a hair outside, does not count.
@@ -206,7 +240,7 @@ $("desk").addEventListener("click", (e) => {
 // The ribbon's tail: a click turns to the latest page.
 $("tailHit").addEventListener("click", (e) => {
   e.stopPropagation();
-  if (book.state !== "open" || ui.modal || !pinAuth.isUnlocked()) return;
+  if (book.state !== "open" || ui.modal || !trackerLock.isUnlocked()) return;
   whenIdle(() => { flipTo(latest()); panTo(pageFor(latest()), 620); });
 });
 
@@ -286,11 +320,11 @@ function addWin(data) {
   return files.length ? addPictures(files) : keep({ title: "", text: text.slice(0, 2000), blobs: [] });
 }
 document.addEventListener("lwa-add-entry", () => {
-  if (!ui.modal && pinAuth.isUnlocked()) writeWin();
+  if (!ui.modal && trackerLock.isUnlocked()) writeWin();
 });
 $("flat").addEventListener("lwa-press", (e) => {
   const t = e.detail.target;
-  if (t instanceof Element && !ui.modal && pinAuth.isUnlocked() && t.closest(".slot.next .plus, .addFab")) writeWin();
+  if (t instanceof Element && !ui.modal && trackerLock.isUnlocked() && t.closest(".slot.next .plus, .addFab")) writeWin();
 });
 function pickPictures() {
   const input = $("pics");
@@ -382,7 +416,7 @@ function clearWritePhotos() {
 }
 
 function writeWin() {
-  if (ui.modal || !pinAuth.isUnlocked() || book.state === "moving" || !wEl.hidden) return;
+  if (ui.modal || !trackerLock.isUnlocked() || book.state === "moving" || !wEl.hidden) return;
   ui.modal++;
   clearWritePhotos();
   wTitleInput.value = "";
@@ -463,11 +497,11 @@ addEventListener("keydown", (e) => { if (!wEl.hidden && e.key === "Escape") { e.
 addEventListener("dragover", (e) => { e.preventDefault(); point(e.clientX, e.clientY); });
 addEventListener("drop", (e) => {
   e.preventDefault();
-  if (ui.modal || !pinAuth.isUnlocked() || (book.state === "shut" && !onBook(e.clientX, e.clientY))) return;
+  if (ui.modal || !trackerLock.isUnlocked() || (book.state === "shut" && !onBook(e.clientX, e.clientY))) return;
   addWin(e.dataTransfer);
 });
 addEventListener("paste", (e) => {
-  if (e.target.closest?.("input, textarea, [contenteditable]") || ui.modal || !pinAuth.isUnlocked()) return;
+  if (e.target.closest?.("input, textarea, [contenteditable]") || ui.modal || !trackerLock.isUnlocked()) return;
   addWin(e.clipboardData);
 });
 
@@ -478,6 +512,7 @@ async function loadWins() {
   whenIdle(() => setWins(app.wins, app.store));
 }
 async function useFiles() {
+  if (trackerLock.isProtected() || trackerLock.needsMigration() || trackerLock.isUnrecoverableLegacy()) return;
   const files = fileStorage(app.desktop);
   try {
     await files.list();                               // proves the folder can be read before switching
@@ -486,6 +521,37 @@ async function useFiles() {
     if (old.kind === "browser") await migrate(old, files).catch(() => {});
     await loadWins();
   } catch (err) { say("staying in this browser's storage: " + (err.message || err)); }
+}
+
+async function prepareSecurityStorage() {
+  const draft = prefs.get("draft", null);
+  if (draft) await trackerAuth.importPlainRecord("diary_state", { draft });
+  if (app.store.kind !== "files") return;
+  const previous = app.store;
+  const wins = await previous.list();
+  const browser = browserStorage();
+  const existingIds = new Set((await browser.list()).map((win) => String(win.id)));
+  for (const win of wins) {
+    if (existingIds.has(String(win.id))) continue;
+    const pictures = previous.blobs ? await previous.blobs(win) : [];
+    await browser.importRecord(win, pictures);
+    existingIds.add(String(win.id));
+  }
+  pendingFileMigration = { source: previous, wins };
+  app.store = browser;
+  app.wins = await browser.list();
+}
+
+async function finishFileMigrationAfterProtection() {
+  if (!pendingFileMigration) return;
+  const { source, wins } = pendingFileMigration;
+  let failures = 0;
+  for (const win of wins) {
+    try { await source.remove(win); }
+    catch { failures++; }
+  }
+  pendingFileMigration = null;
+  if (failures) say(`PIN protection is on, but ${failures} old file copy/copies remain in the previous file location.`, 0);
 }
 
 // ---------------------------------------------------------------- back up and restore
@@ -560,7 +626,10 @@ initZoom({
   find: (id) => app.wins.find((w) => w.id === id),
   urls: (w) => (app.store.urls ? app.store.urls(w) : Promise.resolve([])),
   save: (w, patch) => app.store.update(w, patch),
-  isProtected: () => pinAuth.isProtected(),
+  isProtected: () => trackerLock.isProtected(),
+  saveDraft: (draft) => saveDiaryState(draft),
+  clearDraft: () => clearDiaryState(),
+  isUnlocked: () => trackerLock.isUnlocked(),
   async redate(w, createdAt) {                        // the win moves to its new day, and the book turns to it
     try { await app.store.update(w, { createdAt }); } catch (e) { return say("could not change that day: " + (e.message || e)); }
     app.wins.sort(byDate);
@@ -575,11 +644,11 @@ initZoom({
 });
 initLook({
   backup, restore, pickPictures, writeWin,
-  isProtected: () => pinAuth.isProtected(),
-  setPassword: () => pinAuth.openSetupFromSettings(),
-  changePassword: () => pinAuth.openChangePassword(),
-  removePassword: () => pinAuth.openRemovePassword(),
-  lock: () => { closeLook(); pinAuth.lock("manual"); },
+  isProtected: () => trackerLock.isProtected(),
+  setPin: () => securityUI.setPin(),
+  changePin: () => securityUI.changePin(),
+  removePin: () => securityUI.removePin(),
+  lock: () => { closeLook(); securityUI.lock(); },
   count: () => app.wins.length,
   kept: () => (app.store.kind === "files" ? "they go to the Trash." : "this cannot be undone, so back up first if you want them."),
   async clearAll() {
@@ -742,13 +811,13 @@ function concealDiaryContent() {
   if (!wEl.hidden) endWrite(false);
   const zEl = $("zoom");
   if (zEl && !zEl.hidden) $("zCancel")?.click();
-  if (pinAuth.isProtected()) prefs.set("draft", null);
+  if (trackerLock.isProtected()) prefs.set("draft", null);
   app.wins = [];
   whenIdle(() => setWins([], app.store, { jump: false }));
 }
 
 async function closeBookForLock() {
-  if (pinAuth.isProtected()) {
+  if (trackerLock.isProtected()) {
     concealDiaryContent();
   } else {
     closeLook();
@@ -780,41 +849,40 @@ async function openBookForUnlock() {
     repaginate();
     book.pan = panAim = pageFor(pages.spread);
     draw();
-    if (!pinAuth.isProtected()) {
-      const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
-      if (at >= 0) {
-        whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); });
-      }
+    const records = await trackerAuth.getAllStoredRecords();
+    const privateDraft = records.find((record) => record.record_id === "diary_state")?.payload?.draft;
+    const draft = trackerLock.isProtected() ? privateDraft : (privateDraft || prefs.get("draft", null));
+    if (trackerLock.isProtected()) prefs.set("draft", null);
+    const at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
+    if (at >= 0) {
+      whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); });
     }
   });
 }
 
-pinAuth.init({
+trackerLock.init({
   async onUnlock() {
     await openBookForUnlock();
   },
   async onLock() {
     await closeBookForLock();
   },
-  async migrateEncryptAll() {
-    if (app.store.migrateEncryptAll) {
-      await app.store.migrateEncryptAll();
-    }
+  async beforeLock() {
+    await flushDiaryState();
   },
-  async migrateDecryptAll() {
-    if (app.store.migrateDecryptAll) {
-      await app.store.migrateDecryptAll();
-    }
+  async prepareSecurityStorage() {
+    await prepareSecurityStorage();
   },
   clearMemoryCache() {
     app.store.lockCache?.();
   },
-  onPasswordStateChange(enabled) {
+  async onProtectionStateChange(enabled) {
     if (enabled) prefs.set("draft", null);
+    if (enabled) await finishFileMigrationAfterProtection();
   },
 });
 
-const hasSession = await pinAuth.checkSession();
+const hasSession = await trackerLock.checkSession();
 if (hasSession) {
   await ensureDiaryLoaded();
 } else {
