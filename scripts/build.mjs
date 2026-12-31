@@ -12,8 +12,10 @@ for (const rel of requiredSources) {
   }
 }
 
-fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });
+for (const stale of ["index.html", "css", "js", "art"]) {
+  fs.rmSync(path.join(outDir, stale), { recursive: true, force: true });
+}
 
 const copyTargets = [
   { src: "index.html", dest: "index.html" },
@@ -29,7 +31,7 @@ for (const { src, dest } of copyTargets) {
   });
 }
 
-for (const rel of ["index.html", "css/app.css", "js/app.js", "art/example.png"]) {
+for (const rel of ["index.html", "css/app.css", "css/pin-auth.css", "js/app.js", "js/pin-auth.js", "art/example.png"]) {
   if (!fs.existsSync(path.join(outDir, rel))) {
     throw new Error(`Build verification failed, missing public/${rel}`);
   }

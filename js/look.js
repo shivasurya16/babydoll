@@ -129,6 +129,7 @@ async function build() {
     yes.onclick = async () => { note("clearing\u2026"); note(await api.clearAll()); };
   };
   if (api.folder()) { const b = make("button", "lopt", "open folder"); b.onclick = () => api.folder()(); keep.push(b); }
+  if (api.lock) { const b = make("button", "lopt", "lock diary"); b.title = "Ctrl+Shift+L"; b.onclick = () => api.lock(); keep.push(b); }
   const desk = (await api.desk()).map((x) => { const b = make("button", "lopt", x.label); b.classList.toggle("on", x.on);
     b.onclick = async () => { if (!b.classList.contains("on")) b.classList.toggle("on", await x.ask()); }; return b; });
   status = make("div", "lstatus", api.where());

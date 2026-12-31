@@ -8,6 +8,7 @@ import { initZoom, openZoom } from "./zoom.js";
 import { land } from "./add.js";
 import { initLook, closeLook, coverHex } from "./look.js";
 import { hello, helloAction, greeting } from "./hello.js";
+import { pinAuth } from "./pin-auth.js";
 
 const bookEl = $("book"), hint = $("hint");
 const OPTIONS = { frame: false, transparent: true, hasShadow: false, dragHeight: 0,
@@ -139,24 +140,45 @@ onStep((dir) => {
   else closeDiary();
 });
 
+let bookBusy = false;
+let bookSync = Promise.resolve();
+
+function runBookSync(fn) {
+  const next = bookSync.then(async () => {
+    bookBusy = true;
+    try {
+      return await fn();
+    } finally {
+      bookBusy = false;
+    }
+  });
+  bookSync = next.catch(() => {});
+  return next;
+}
+
 async function openDiary() {
-  if (book.state !== "shut" || ui.modal) return;
-  setIgnore(false);
-  const hovered = bookEl.classList.contains("hover");
-  bookEl.classList.remove("hover");
-  await open({ hovered });
-  whenIdle(() => { repaginate(); book.pan = panAim = pageFor(pages.spread); draw(); });
+  if (bookBusy || pinAuth.isTransitioning() || book.state !== "shut" || ui.modal) return;
+  if (!pinAuth.isUnlocked()) {
+    pinAuth.requireUnlock();
+    return;
+  }
+  await runBookSync(async () => {
+    if (book.state !== "shut") return;
+    setIgnore(false);
+    const hovered = bookEl.classList.contains("hover");
+    bookEl.classList.remove("hover");
+    if (!(await open({ hovered }))) return;
+    whenIdle(() => { repaginate(); book.pan = panAim = pageFor(pages.spread); draw(); });
+  });
 }
+
 async function closeDiary() {
-  if (book.state !== "open" || ui.modal) return;
-  closeLook();
-  await settled();                                    // a page in the air lands first
-  if (!(await close())) return;
-  settle();
-  if (app.overlay && !pointerOn) setIgnore(true);
+  if (bookBusy || pinAuth.isTransitioning() || book.state !== "open" || ui.modal) return;
+  await pinAuth.lock("manual");
 }
-addEventListener("keydown", (e) => { if (e.key === "Escape" && !ui.modal) closeDiary(); });
-bookEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && book.state === "shut") { e.preventDefault(); openDiary(); } });
+
+addEventListener("keydown", (e) => { if (e.key === "Escape" && !ui.modal && !bookBusy && pinAuth.isUnlocked()) closeDiary(); });
+bookEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && book.state === "shut" && !bookBusy) { e.preventDefault(); openDiary(); } });
 // A click on the desk closes the book, but only a plain click that both starts and ends clear of it:
 // a page dragged past the edge, or a corner clicked a hair outside, does not count.
 const clearOfBook = (x, y) => {
@@ -177,7 +199,7 @@ $("desk").addEventListener("click", (e) => {
 // The ribbon's tail: a click turns to the latest page.
 $("tailHit").addEventListener("click", (e) => {
   e.stopPropagation();
-  if (book.state !== "open" || ui.modal) return;
+  if (book.state !== "open" || ui.modal || !pinAuth.isUnlocked()) return;
   whenIdle(() => { flipTo(latest()); panTo(pageFor(latest()), 620); });
 });
 
@@ -257,11 +279,11 @@ function addWin(data) {
   return files.length ? addPictures(files) : keep({ title: "", text: text.slice(0, 2000), blobs: [] });
 }
 document.addEventListener("lwa-add-entry", () => {
-  if (!ui.modal) writeWin();
+  if (!ui.modal && pinAuth.isUnlocked()) writeWin();
 });
 $("flat").addEventListener("lwa-press", (e) => {
   const t = e.detail.target;
-  if (t instanceof Element && !ui.modal && t.closest(".slot.next .plus, .addFab")) writeWin();
+  if (t instanceof Element && !ui.modal && pinAuth.isUnlocked() && t.closest(".slot.next .plus, .addFab")) writeWin();
 });
 function pickPictures() {
   const input = $("pics");
@@ -353,7 +375,7 @@ function clearWritePhotos() {
 }
 
 function writeWin() {
-  if (ui.modal || book.state === "moving" || !wEl.hidden) return;
+  if (ui.modal || !pinAuth.isUnlocked() || book.state === "moving" || !wEl.hidden) return;
   ui.modal++;
   clearWritePhotos();
   wTitleInput.value = "";
@@ -434,11 +456,11 @@ addEventListener("keydown", (e) => { if (!wEl.hidden && e.key === "Escape") { e.
 addEventListener("dragover", (e) => { e.preventDefault(); point(e.clientX, e.clientY); });
 addEventListener("drop", (e) => {
   e.preventDefault();
-  if (ui.modal || (book.state === "shut" && !onBook(e.clientX, e.clientY))) return;
+  if (ui.modal || !pinAuth.isUnlocked() || (book.state === "shut" && !onBook(e.clientX, e.clientY))) return;
   addWin(e.dataTransfer);
 });
 addEventListener("paste", (e) => {
-  if (e.target.closest?.("input, textarea, [contenteditable]") || ui.modal) return;
+  if (e.target.closest?.("input, textarea, [contenteditable]") || ui.modal || !pinAuth.isUnlocked()) return;
   addWin(e.clipboardData);
 });
 
@@ -545,6 +567,7 @@ initZoom({
 });
 initLook({
   backup, restore, pickPictures, writeWin,
+  lock: () => { closeLook(); pinAuth.lock("manual"); },
   count: () => app.wins.length,
   kept: () => (app.store.kind === "files" ? "they go to the Trash." : "this cannot be undone, so back up first if you want them."),
   async clearAll() {
@@ -689,17 +712,76 @@ await hello({ open: openDiary, done() { settle(); whenIdle(() => setWins(app.win
 settle();
 // test hook: hold the motion at any point, and look at state
 window.__lwa = { app, book, pages, writeWin, ui, turn: turnDebug, pose(v) { book.state = v >= 1 ? "open" : v > 0 ? "moving" : "shut"; bookEl.classList.toggle("busy", v > 0); book.t = v; draw(); } };
-await loadWins();
-// An empty diary gets one example win taped in, once, so it is clear what goes here. It can be removed like any other.
-if (!app.wins.length && !prefs.get("example", null)) {
-  try {
-    const blob = await (await fetch("art/example.png")).blob();
-    const w = await app.store.add({ title: "", text: "this made my week", blobs: [blob] });
-    prefs.set("example", w.id);
-    await loadWins();
-  } catch { /* the diary just starts empty */ }
+async function ensureDiaryLoaded() {
+  await loadWins();
+  // An empty diary gets one example win taped in, once, so it is clear what goes here. It can be removed like any other.
+  if (!app.wins.length && !prefs.get("example", null)) {
+    try {
+      const blob = await (await fetch("art/example.png")).blob();
+      const w = await app.store.add({ title: "", text: "this made my week", blobs: [blob] });
+      prefs.set("example", w.id);
+      await loadWins();
+    } catch { /* the diary just starts empty */ }
+  }
+}
+
+function concealDiaryContent() {
+  closeLook();
+  if (!wEl.hidden) endWrite(false);
+  const zEl = $("zoom");
+  if (zEl && !zEl.hidden) $("zCancel")?.click();
+  app.wins = [];
+  whenIdle(() => setWins([], app.store, { jump: false }));
+}
+
+async function closeBookForLock() {
+  concealDiaryContent();
+  await runBookSync(async () => {
+    await settled();
+    if (book.state === "open") {
+      await close();
+      settle();
+      if (app.overlay && !pointerOn) setIgnore(true);
+    }
+  });
+}
+
+async function openBookForUnlock() {
+  await runBookSync(async () => {
+    setIgnore(false);
+    if (book.state === "shut") {
+      const hovered = bookEl.classList.contains("hover");
+      bookEl.classList.remove("hover");
+      await open({ hovered });
+    }
+    await ensureDiaryLoaded();
+    whenIdle(() => { repaginate(); book.pan = panAim = pageFor(pages.spread); draw(); });
+    const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
+    if (at >= 0) {
+      whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); });
+    }
+  });
+}
+
+pinAuth.init({
+  async onUnlock() {
+    await openBookForUnlock();
+  },
+  async onLock() {
+    await closeBookForLock();
+  },
+});
+
+const hasSession = await pinAuth.checkSession();
+if (hasSession) {
+  await ensureDiaryLoaded();
+} else {
+  app.wins = [];
+  setWins([], app.store, { jump: false });
 }
 await lightUp().catch(() => {});
-// A new version reloads the page: a half-typed note comes back where it was.
-const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
-if (at >= 0 && book.state === "shut") { await openDiary(); whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); }); }
+// A new version reloads the page: a half-typed note comes back where it was when already unlocked.
+if (hasSession) {
+  const draft = prefs.get("draft", null), at = draft ? app.wins.findIndex((w) => w.id === draft.id) : -1;
+  if (at >= 0 && book.state === "shut") { await openDiary(); whenIdle(() => { show(spreadOf(app.wins[at])); openZoom(draft.id, draft); }); }
+}
